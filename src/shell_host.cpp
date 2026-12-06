@@ -5,6 +5,7 @@
 #include <shobjidl.h>
 #include <shellapi.h>
 #include <shlwapi.h>
+#include <shellscalingapi.h>
 #include <dwmapi.h>
 #include <mmdeviceapi.h>
 #include <endpointvolume.h>
@@ -394,6 +395,8 @@ void ShellHost::CreateTrayProxyWindow() {
 }
 
 void ShellHost::DestroyWallpaperWindows() {
+    m_desktopIcons.Detach();
+    m_primaryWallpaperWnd = nullptr;
     for (HWND hw : m_wallpaperWnds) {
         if (hw && IsWindow(hw)) {
             DestroyWindow(hw);
@@ -409,11 +412,15 @@ void ShellHost::SyncWallpaperWindows() {
         HINSTANCE hInst;
         ShellHost* self;
         std::vector<HWND>* out;
+        HWND primaryHwnd = nullptr;
+        float primaryDpi = 1.0f;
+        HWND fallbackHwnd = nullptr;
+        float fallbackDpi = 1.0f;
     } ctx{hInst, this, &m_wallpaperWnds};
 
     EnumDisplayMonitors(
         nullptr, nullptr,
-        [](HMONITOR, HDC, LPRECT rc, LPARAM lp) -> BOOL {
+        [](HMONITOR hMon, HDC, LPRECT rc, LPARAM lp) -> BOOL {
             if (!rc) return TRUE;
             auto* c = reinterpret_cast<WpCtx*>(lp);
             int x = rc->left;
@@ -423,16 +430,37 @@ void ShellHost::SyncWallpaperWindows() {
             if (w <= 0 || h <= 0) return TRUE;
             HWND hw = CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                L"MacIslandDock_Wallpaper", L"", WS_POPUP | WS_VISIBLE,
+                L"MacIslandDock_Wallpaper", L"", WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN,
                 x, y, w, h, nullptr, nullptr, c->hInst, c->self);
             if (hw) {
                 // Re-assert exact physical coordinates under mixed-DPI setups
                 SetWindowPos(hw, HWND_BOTTOM, x, y, w, h, SWP_NOACTIVATE);
                 c->out->push_back(hw);
+
+                UINT dx = 96, dy = 96;
+                if (FAILED(GetDpiForMonitor(hMon, MDT_EFFECTIVE_DPI, &dx, &dy)) || dx == 0) {
+                    dx = 96;
+                }
+                float dpiScale = dx / 96.0f;
+                MONITORINFO mi{sizeof(mi)};
+                if (GetMonitorInfoW(hMon, &mi) && (mi.dwFlags & MONITORINFOF_PRIMARY)) {
+                    c->primaryHwnd = hw;
+                    c->primaryDpi = dpiScale;
+                } else if (!c->fallbackHwnd) {
+                    c->fallbackHwnd = hw;
+                    c->fallbackDpi = dpiScale;
+                }
             }
             return TRUE;
         },
         reinterpret_cast<LPARAM>(&ctx));
+
+    HWND target = ctx.primaryHwnd ? ctx.primaryHwnd : ctx.fallbackHwnd;
+    float targetDpi = ctx.primaryHwnd ? ctx.primaryDpi : ctx.fallbackDpi;
+    if (target) {
+        m_primaryWallpaperWnd = target;
+        m_desktopIcons.Attach(target, targetDpi);
+    }
 }
 
 bool ShellHost::StartShellWindows() {
@@ -1086,11 +1114,24 @@ LRESULT CALLBACK ShellHost::WallpaperWndProc(HWND hWnd, UINT msg, WPARAM wParam,
     }
     if (!self) return DefWindowProcW(hWnd, msg, wParam, lParam);
 
+    if (hWnd == self->m_primaryWallpaperWnd) {
+        LRESULT iconRes = 0;
+        if (self->m_desktopIcons.HandleParentMessage(hWnd, msg, wParam, lParam, &iconRes)) {
+            return iconRes;
+        }
+    }
+
     switch (msg) {
         case WM_MOUSEACTIVATE:
-            return MA_NOACTIVATE;
+            return (hWnd == self->m_primaryWallpaperWnd) ? MA_ACTIVATE : MA_NOACTIVATE;
         case WM_ERASEBKGND:
+            if (WindowFromDC(reinterpret_cast<HDC>(wParam)) != hWnd) {
+                self->PaintWallpaper(hWnd, reinterpret_cast<HDC>(wParam));
+            }
             return 1;
+        case WM_PRINTCLIENT:
+            self->PaintWallpaper(hWnd, reinterpret_cast<HDC>(wParam));
+            return 0;
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             HDC hdc = BeginPaint(hWnd, &ps);
@@ -1098,6 +1139,11 @@ LRESULT CALLBACK ShellHost::WallpaperWndProc(HWND hWnd, UINT msg, WPARAM wParam,
             EndPaint(hWnd, &ps);
             return 0;
         }
+        case WM_SIZE:
+            if (hWnd == self->m_primaryWallpaperWnd) {
+                self->m_desktopIcons.Resize();
+            }
+            return 0;
         case WM_DPICHANGED:
             return 0;
         case WM_DISPLAYCHANGE:

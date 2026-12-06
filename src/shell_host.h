@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "alt_tab.h"
+#include "desktop_icons.h"
 
 class ShellHost {
    public:
@@ -53,6 +54,8 @@ class ShellHost {
     HWND m_trayWnd = nullptr;
     HWND m_trayNotifyWnd = nullptr;
     std::vector<HWND> m_wallpaperWnds;
+    HWND m_primaryWallpaperWnd = nullptr;
+    DesktopIcons m_desktopIcons;
     HHOOK m_kbHook = nullptr;
     HWINEVENTHOOK m_strayHook = nullptr;
     HANDLE m_startupMutex = nullptr;

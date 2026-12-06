@@ -60,7 +60,7 @@ if ($needCore) {
 }
 
 # 3. Compile standalone C++ units
-$units = @('windhawk_shim', 'standalone_dock', 'alt_tab', 'shell_host', 'main')
+$units = @('windhawk_shim', 'standalone_dock', 'alt_tab', 'desktop_icons', 'shell_host', 'main')
 $objs = @($coreObj)
 foreach ($u in $units) {
     $cpp = Join-Path $srcDir "$u.cpp"
@@ -80,10 +80,19 @@ $libs = @(
     '-ld3d11', '-ldxgi', '-ldcomp', '-lwindowscodecs', '-lpropsys', '-lpsapi',
     '-lwlanapi', '-luuid', '-lversion', '-lbthprops', '-ldxva2', '-lshlwapi',
     '-lwinhttp', '-lwinmm', '-liphlpapi', '-lshcore', '-lcomdlg32', '-limm32',
-    '-lsetupapi', '-lcfgmgr32', '-luserenv', '-lbcrypt', '-luser32', '-ladvapi32'
+    '-lsetupapi', '-lcfgmgr32', '-luserenv', '-lbcrypt', '-luxtheme', '-luser32', '-ladvapi32'
 )
 Write-Host "Linking $exePath..."
 & $clang -target x86_64-w64-mingw32 -static-libstdc++ -static-libgcc @objs -o $exePath @libs
 if ($LASTEXITCODE -ne 0) { throw "Linking failed" }
+
+# 5. Embed ComCtl32 v6 + PerMonitorV2 application manifest
+$manifestPath = Join-Path $srcDir 'app.manifest'
+$embedPy = Join-Path $root 'tools\embed_manifest.py'
+if (Test-Path $manifestPath) {
+    $env:PYTHONUTF8 = '1'
+    python $embedPy $exePath $manifestPath
+    if ($LASTEXITCODE -ne 0) { throw "Manifest embedding failed" }
+}
 
 Write-Host "BUILD SUCCESS: $exePath"
