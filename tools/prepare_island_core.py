@@ -71,6 +71,29 @@ text = replace_exact(
 
 # 5. Handle WM_APP_TRIGGER_LAUNCHER in Island::WndProc
 nl = "\r\n" if "\r\n" in text else "\n"
+
+# 4b. Avoid 0.8s continuous 60 FPS morphing animation on every 1s usageCpu/RAM/GPU tick
+old_usage_anim = (
+    f"        m_usageFrom[i] = shown;{nl}"
+    f"        m_usageTo[i] = values[i];{nl}"
+    f"        m_usageChangedAt[i] = shown < 0 || values[i] < 0 ? 0 : now;{nl}"
+    f"    }}{nl}"
+    f"    if (changed) {{{nl}"
+    f"        StartAnimating();{nl}"
+    f"        Render();{nl}"
+    f"    }}"
+)
+new_usage_anim = (
+    f"        m_usageFrom[i] = values[i];{nl}"
+    f"        m_usageTo[i] = values[i];{nl}"
+    f"        m_usageChangedAt[i] = 0;{nl}"
+    f"    }}{nl}"
+    f"    if (changed) {{{nl}"
+    f"        Render();{nl}"
+    f"    }}"
+)
+text = replace_exact(text, old_usage_anim, new_usage_anim, "OnUsage_NoContinuousAnim")
+
 text = replace_exact(
     text,
     f"        case WM_APP_BADGES: {{{nl}",

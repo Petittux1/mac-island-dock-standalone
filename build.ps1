@@ -16,11 +16,14 @@ if (-not (Test-Path $buildDir)) {
 
 # 1. Regenerate island_core_gen.cpp if missing or older than source mod
 $modSrc = 'C:\ProgramData\Windhawk\ModsSource\mac-island-dock.wh.cpp'
+$prepPy = Join-Path $root 'tools\prepare_island_core.py'
 $genCpp = Join-Path $buildDir 'island_core_gen.cpp'
-if ($Clean -or -not (Test-Path $genCpp) -or ((Get-Item $modSrc).LastWriteTime -gt (Get-Item $genCpp).LastWriteTime)) {
+if ($Clean -or -not (Test-Path $genCpp) -or
+    ((Get-Item $modSrc).LastWriteTime -gt (Get-Item $genCpp).LastWriteTime) -or
+    ((Get-Item $prepPy).LastWriteTime -gt (Get-Item $genCpp).LastWriteTime)) {
     Write-Host "Generating island_core_gen.cpp from v3.4.1..."
     $env:PYTHONUTF8 = '1'
-    python (Join-Path $root 'tools\prepare_island_core.py')
+    python $prepPy
     if ($LASTEXITCODE -ne 0) { throw "prepare_island_core.py failed" }
 }
 
