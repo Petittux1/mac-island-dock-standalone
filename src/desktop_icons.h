@@ -2,11 +2,11 @@
 
 #include <windows.h>
 #include <commctrl.h>
-#include <shobjidl.h>
 #include <atomic>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 constexpr UINT WM_APP_DESKTOP_REFRESH = WM_APP + 225;
@@ -42,6 +42,8 @@ class DesktopIcons {
     void CreateFontAndImageList();
     void DestroyFontAndImageList();
     void ComputeWorkMargins(int* left, int* top, int* right, int* bottom) const;
+    std::pair<int, int> PixelToCell(POINT pt, int maxCols, int maxRows) const;
+    POINT CellToPixel(int col, int row) const;
     void PlaceItemsOnGrid();
     void LoadSavedPositions();
     void SavePositions() const;
@@ -50,8 +52,15 @@ class DesktopIcons {
 
     void OpenSelectedItems();
     void OpenItem(const DesktopItem& item);
+    void OpenItemAsAdmin(const DesktopItem& item);
+    void OpenItemLocation(const DesktopItem& item);
+    void OpenItemProperties(const DesktopItem& item);
     void DeleteSelectedItems(bool permanent);
     void BeginRenameSelected();
+    void CopySelectedToClipboard(bool cut);
+    void PasteFromClipboard();
+    bool ClipboardHasFiles() const;
+    void CopyPathToClipboard(const std::vector<int>& indices);
     void ShowItemContextMenu(const std::vector<int>& indices, POINT screenPt);
     void ShowRecycleBinMenu(POINT screenPt);
     void ShowBackgroundMenu(POINT screenPt);
@@ -59,6 +68,10 @@ class DesktopIcons {
     void CreateNewTextFile();
     void ToggleIconsVisible();
     void ResetIconLayout();
+
+    void BeginDrag(int leadIndex, POINT startListClientPt);
+    void UpdateDrag();
+    void FinishDrag(bool cancel);
 
     void StartWatcher();
     void StopWatcher();
@@ -78,8 +91,10 @@ class DesktopIcons {
     std::wstring m_userDesktop;
     std::wstring m_publicDesktop;
 
-    IContextMenu2* m_activeCm2 = nullptr;
-    IContextMenu3* m_activeCm3 = nullptr;
+    bool m_dragging = false;
+    HIMAGELIST m_dragImage = nullptr;
+    POINT m_dragStartClient{};
+    std::vector<int> m_dragIndices;
 
     std::atomic<bool> m_watchStop{false};
     HANDLE m_watchStopEvent = nullptr;

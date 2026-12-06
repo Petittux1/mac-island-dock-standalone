@@ -3,6 +3,7 @@
 
 #include <commoncontrols.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 #include <shellapi.h>
 #include <uxtheme.h>
 #include <wrl/client.h>
@@ -12,7 +13,6 @@
 #include <cwctype>
 #include <fstream>
 #include <set>
-#include <sstream>
 
 using Microsoft::WRL::ComPtr;
 
@@ -71,6 +71,33 @@ std::wstring BuildUniquePath(const std::wstring& dir, const std::wstring& base, 
         }
     }
     return dir + L"\\" + base + ext;
+}
+
+bool IsExecutableItem(const DesktopItem& item) {
+    if (item.isFolder || item.isRecycleBin) return false;
+    return EndsWithCaseInsensitive(item.fullPath, L".exe") ||
+           EndsWithCaseInsensitive(item.fullPath, L".lnk") ||
+           EndsWithCaseInsensitive(item.fullPath, L".bat") ||
+           EndsWithCaseInsensitive(item.fullPath, L".cmd") ||
+           EndsWithCaseInsensitive(item.fullPath, L".ps1") ||
+           EndsWithCaseInsensitive(item.fullPath, L".msi");
+}
+
+std::wstring ResolveShortcutTarget(const std::wstring& lnkPath) {
+    ComPtr<IShellLinkW> link;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&link))) || !link) {
+        return L"";
+    }
+    ComPtr<IPersistFile> pf;
+    if (FAILED(link.As(&pf)) || !pf) return L"";
+    if (FAILED(pf->Load(lnkPath.c_str(), STGM_READ))) return L"";
+    WCHAR target[MAX_PATH * 2]{};
+    WIN32_FIND_DATAW fd{};
+    if (SUCCEEDED(link->GetPath(target, ARRAYSIZE(target), &fd, SLGP_RAWPATH)) && target[0]) {
+        return target;
+    }
+    return L"";
 }
 
 }  // namespace
@@ -142,6 +169,22 @@ void DesktopIcons::ComputeWorkMargins(int* left, int* top, int* right, int* bott
     *bottom = static_cast<int>(std::lround(12.0f * m_dpiScale));
 }
 
+std::pair<int, int> DesktopIcons::PixelToCell(POINT pt, int maxCols, int maxRows) const {
+    int padX = static_cast<int>(std::lround(6.0f * m_dpiScale));
+    int padY = static_cast<int>(std::lround(4.0f * m_dpiScale));
+    int col = static_cast<int>(std::lround(static_cast<double>(pt.x - padX) / m_cellW));
+    int row = static_cast<int>(std::lround(static_cast<double>(pt.y - padY) / m_cellH));
+    col = std::clamp(col, 0, std::max(0, maxCols - 1));
+    row = std::clamp(row, 0, std::max(0, maxRows - 1));
+    return {col, row};
+}
+
+POINT DesktopIcons::CellToPixel(int col, int row) const {
+    int padX = static_cast<int>(std::lround(6.0f * m_dpiScale));
+    int padY = static_cast<int>(std::lround(4.0f * m_dpiScale));
+    return POINT{col * m_cellW + padX, row * m_cellH + padY};
+}
+
 void DesktopIcons::CreateFontAndImageList() {
     DestroyFontAndImageList();
     m_iconPx = std::clamp(static_cast<int>(std::lround(44.0f * m_dpiScale)), 24, 128);
@@ -150,7 +193,6 @@ void DesktopIcons::CreateFontAndImageList() {
 
     m_imageList = ImageList_Create(m_iconPx, m_iconPx, ILC_COLOR32 | ILC_MASK, 64, 32);
     int fontPx = -static_cast<int>(std::lround(12.0f * m_dpiScale));
-    // ANTIALIASED_QUALITY avoids ClearType color fringes on transparent desktop shadow labels
     m_font = CreateFontW(
         fontPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
@@ -206,8 +248,7 @@ bool DesktopIcons::Attach(HWND parentWallpaperWnd, float dpiScale) {
         return false;
     }
 
-    constexpr DWORD kExStyle = LVS_EX_DOUBLEBUFFER | LVS_EX_SNAPTOGRID |
-                               kLvExTransparentBkgnd | kLvExTransparentShadowText;
+    constexpr DWORD kExStyle = LVS_EX_DOUBLEBUFFER | kLvExTransparentBkgnd | kLvExTransparentShadowText;
     ListView_SetExtendedListViewStyleEx(m_list, kExStyle, kExStyle);
     SetWindowTheme(m_list, L"Explorer", nullptr);
     ListView_SetBkColor(m_list, CLR_NONE);
@@ -230,6 +271,9 @@ bool DesktopIcons::Attach(HWND parentWallpaperWnd, float dpiScale) {
 }
 
 void DesktopIcons::Detach() {
+    if (m_dragging) {
+        FinishDrag(true);
+    }
     StopWatcher();
     if (m_parent) {
         KillTimer(m_parent, kRefreshDebounceTimerId);
@@ -242,8 +286,6 @@ void DesktopIcons::Detach() {
     }
     DestroyFontAndImageList();
     m_items.clear();
-    m_activeCm2 = nullptr;
-    m_activeCm3 = nullptr;
     m_parent = nullptr;
 }
 
@@ -311,30 +353,24 @@ void DesktopIcons::PlaceItemsOnGrid() {
     int listW = std::max(m_cellW, static_cast<int>(rc.right - rc.left));
     int listH = std::max(m_cellH, static_cast<int>(rc.bottom - rc.top));
 
+    int maxCols = std::max(1, listW / m_cellW);
     int rowsPerCol = std::max(1, listH / m_cellH);
-    int maxX = std::max(0, listW - m_cellW);
-    int maxY = std::max(0, listH - m_cellH);
 
     std::set<std::pair<int, int>> occupied;
     std::vector<POINT> finalPos(m_items.size(), POINT{-1, -1});
 
-    // First pass: place items that have saved positions
     for (size_t i = 0; i < m_items.size(); i++) {
         std::wstring key = m_items[i].isRecycleBin ? L"::recycle_bin::" : ToLower(m_items[i].fullPath);
         auto it = m_savedPos.find(key);
         if (it != m_savedPos.end()) {
-            int px = std::clamp(static_cast<int>(it->second.x), 0, maxX);
-            int py = std::clamp(static_cast<int>(it->second.y), 0, maxY);
-            int gx = std::max(0, static_cast<int>(std::lround(static_cast<double>(px) / m_cellW)));
-            int gy = std::max(0, static_cast<int>(std::lround(static_cast<double>(py) / m_cellH)));
-            if (occupied.find({gx, gy}) == occupied.end()) {
-                occupied.insert({gx, gy});
-                finalPos[i] = POINT{px, py};
+            auto cell = PixelToCell(it->second, maxCols, rowsPerCol);
+            if (occupied.find(cell) == occupied.end()) {
+                occupied.insert(cell);
+                finalPos[i] = CellToPixel(cell.first, cell.second);
             }
         }
     }
 
-    // Second pass: place remaining items into first free column-major grid slot
     int col = 0, row = 0;
     for (size_t i = 0; i < m_items.size(); i++) {
         if (finalPos[i].x >= 0) continue;
@@ -346,8 +382,7 @@ void DesktopIcons::PlaceItemsOnGrid() {
             }
         }
         occupied.insert({col, row});
-        finalPos[i] = POINT{col * m_cellW + static_cast<int>(std::lround(6.0f * m_dpiScale)),
-                            row * m_cellH + static_cast<int>(std::lround(4.0f * m_dpiScale))};
+        finalPos[i] = CellToPixel(col, row);
     }
 
     for (size_t i = 0; i < m_items.size(); i++) {
@@ -358,7 +393,6 @@ void DesktopIcons::PlaceItemsOnGrid() {
 void DesktopIcons::Refresh() {
     if (!m_list) return;
 
-    // Preserve current positions before clearing
     if (!m_items.empty() && ListView_GetItemCount(m_list) == static_cast<int>(m_items.size())) {
         for (size_t i = 0; i < m_items.size(); i++) {
             POINT pt{};
@@ -455,6 +489,50 @@ void DesktopIcons::OpenItem(const DesktopItem& item) {
     ShellExecuteExW(&sei);
 }
 
+void DesktopIcons::OpenItemAsAdmin(const DesktopItem& item) {
+    if (item.isRecycleBin || item.isFolder) return;
+    std::wstring path = item.fullPath;
+    std::thread([path]() {
+        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        SHELLEXECUTEINFOW sei{sizeof(sei)};
+        sei.lpVerb = L"runas";
+        sei.lpFile = path.c_str();
+        std::wstring dir = ParentDirOf(path);
+        sei.lpDirectory = dir.empty() ? nullptr : dir.c_str();
+        sei.nShow = SW_SHOWNORMAL;
+        ShellExecuteExW(&sei);
+        CoUninitialize();
+    }).detach();
+}
+
+void DesktopIcons::OpenItemLocation(const DesktopItem& item) {
+    if (item.isRecycleBin) return;
+    std::wstring target = item.fullPath;
+    if (EndsWithCaseInsensitive(item.fullPath, L".lnk")) {
+        std::wstring resolved = ResolveShortcutTarget(item.fullPath);
+        if (!resolved.empty() && GetFileAttributesW(resolved.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            target = resolved;
+        }
+    }
+    std::wstring args = L"/select,\"" + target + L"\"";
+    ShellExecuteW(m_parent, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+}
+
+void DesktopIcons::OpenItemProperties(const DesktopItem& item) {
+    if (item.isRecycleBin) return;
+    std::wstring path = item.fullPath;
+    std::thread([path]() {
+        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        SHELLEXECUTEINFOW sei{sizeof(sei)};
+        sei.fMask = SEE_MASK_INVOKEIDLIST | SEE_MASK_NOASYNC;
+        sei.lpVerb = L"properties";
+        sei.lpFile = path.c_str();
+        sei.nShow = SW_SHOWNORMAL;
+        ShellExecuteExW(&sei);
+        CoUninitialize();
+    }).detach();
+}
+
 void DesktopIcons::OpenSelectedItems() {
     if (!m_list) return;
     int idx = -1;
@@ -502,11 +580,143 @@ void DesktopIcons::BeginRenameSelected() {
     }
 }
 
+void DesktopIcons::CopySelectedToClipboard(bool cut) {
+    if (!m_list) return;
+    std::wstring multi;
+    int idx = -1;
+    while ((idx = ListView_GetNextItem(m_list, idx, LVNI_SELECTED)) != -1) {
+        if (idx >= 0 && idx < static_cast<int>(m_items.size()) && !m_items[idx].isRecycleBin) {
+            multi += m_items[idx].fullPath;
+            multi.push_back(L'\0');
+        }
+    }
+    if (multi.empty()) return;
+    multi.push_back(L'\0');
+
+    SIZE_T dropSz = sizeof(DROPFILES) + multi.size() * sizeof(wchar_t);
+    HGLOBAL hDrop = GlobalAlloc(GHND, dropSz);
+    if (!hDrop) return;
+    if (auto* df = static_cast<DROPFILES*>(GlobalLock(hDrop))) {
+        df->pFiles = sizeof(DROPFILES);
+        df->fWide = TRUE;
+        memcpy(reinterpret_cast<BYTE*>(df) + sizeof(DROPFILES), multi.data(), multi.size() * sizeof(wchar_t));
+        GlobalUnlock(hDrop);
+    }
+
+    HGLOBAL hEff = GlobalAlloc(GHND, sizeof(DWORD));
+    if (hEff) {
+        if (auto* eff = static_cast<DWORD*>(GlobalLock(hEff))) {
+            *eff = cut ? 2 /*DROPEFFECT_MOVE*/ : 1 /*DROPEFFECT_COPY*/;
+            GlobalUnlock(hEff);
+        }
+    }
+
+    if (OpenClipboard(m_parent)) {
+        EmptyClipboard();
+        if (!SetClipboardData(CF_HDROP, hDrop)) {
+            GlobalFree(hDrop);
+        }
+        UINT cfEff = RegisterClipboardFormatW(L"Preferred DropEffect");
+        if (cfEff && hEff) {
+            if (!SetClipboardData(cfEff, hEff)) {
+                GlobalFree(hEff);
+            }
+        } else if (hEff) {
+            GlobalFree(hEff);
+        }
+        CloseClipboard();
+    } else {
+        GlobalFree(hDrop);
+        if (hEff) GlobalFree(hEff);
+    }
+}
+
+bool DesktopIcons::ClipboardHasFiles() const {
+    return IsClipboardFormatAvailable(CF_HDROP) != FALSE;
+}
+
+void DesktopIcons::PasteFromClipboard() {
+    if (m_userDesktop.empty() || !ClipboardHasFiles()) return;
+    std::wstring multi;
+    bool isCut = false;
+
+    if (!OpenClipboard(m_parent)) return;
+    if (HANDLE hDrop = GetClipboardData(CF_HDROP)) {
+        HDROP drop = static_cast<HDROP>(hDrop);
+        UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+        for (UINT i = 0; i < count; i++) {
+            UINT len = DragQueryFileW(drop, i, nullptr, 0);
+            if (len > 0) {
+                std::wstring p(len, L'\0');
+                DragQueryFileW(drop, i, p.data(), len + 1);
+                multi += p;
+                multi.push_back(L'\0');
+            }
+        }
+    }
+    UINT cfEff = RegisterClipboardFormatW(L"Preferred DropEffect");
+    if (cfEff) {
+        if (HANDLE hEff = GetClipboardData(cfEff)) {
+            if (auto* eff = static_cast<const DWORD*>(GlobalLock(hEff))) {
+                isCut = (*eff == 2 /*DROPEFFECT_MOVE*/);
+                GlobalUnlock(hEff);
+            }
+        }
+    }
+    CloseClipboard();
+
+    if (multi.empty()) return;
+    multi.push_back(L'\0');
+    std::wstring dst = m_userDesktop + L'\0' + L'\0';
+
+    SHFILEOPSTRUCTW op{};
+    op.hwnd = m_parent;
+    op.wFunc = isCut ? FO_MOVE : FO_COPY;
+    op.pFrom = multi.c_str();
+    op.pTo = dst.c_str();
+    op.fFlags = FOF_RENAMEONCOLLISION;
+    if (SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted) {
+        if (isCut && OpenClipboard(m_parent)) {
+            EmptyClipboard();
+            CloseClipboard();
+        }
+        Refresh();
+    }
+}
+
+void DesktopIcons::CopyPathToClipboard(const std::vector<int>& indices) {
+    std::wstring text;
+    for (int idx : indices) {
+        if (idx < 0 || idx >= static_cast<int>(m_items.size()) || m_items[idx].isRecycleBin) continue;
+        if (!text.empty()) text += L"\r\n";
+        text += L"\"" + m_items[idx].fullPath + L"\"";
+    }
+    if (text.empty()) return;
+
+    SIZE_T sz = (text.size() + 1) * sizeof(wchar_t);
+    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, sz);
+    if (!hMem) return;
+    if (void* ptr = GlobalLock(hMem)) {
+        memcpy(ptr, text.c_str(), sz);
+        GlobalUnlock(hMem);
+    }
+    if (OpenClipboard(m_parent)) {
+        EmptyClipboard();
+        if (!SetClipboardData(CF_UNICODETEXT, hMem)) {
+            GlobalFree(hMem);
+        }
+        CloseClipboard();
+    } else {
+        GlobalFree(hMem);
+    }
+}
+
 void DesktopIcons::ShowRecycleBinMenu(POINT screenPt) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
     AppendMenuW(menu, MF_STRING, 1, L"Ouvrir la Corbeille");
     AppendMenuW(menu, MF_STRING, 2, L"Vider la Corbeille");
+    SetMenuDefaultItem(menu, 1, FALSE);
     int cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, screenPt.x, screenPt.y, m_parent, nullptr);
     DestroyMenu(menu);
     if (cmd == 1) {
@@ -524,106 +734,79 @@ void DesktopIcons::ShowItemContextMenu(const std::vector<int>& indices, POINT sc
         return;
     }
 
-    // IContextMenu requires items sharing one parent folder
-    std::wstring baseDir;
-    std::vector<PIDLIST_ABSOLUTE> fullPidls;
-    std::vector<PCUITEMID_CHILD> childPidls;
-    ComPtr<IShellFolder> parentFolder;
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
 
-    for (int idx : indices) {
-        if (idx < 0 || idx >= static_cast<int>(m_items.size()) || m_items[idx].isRecycleBin) continue;
-        std::wstring pdir = ToLower(ParentDirOf(m_items[idx].fullPath));
-        if (baseDir.empty()) {
-            baseDir = pdir;
-        } else if (baseDir != pdir) {
-            continue;
-        }
-        PIDLIST_ABSOLUTE pidl = nullptr;
-        if (FAILED(SHParseDisplayName(m_items[idx].fullPath.c_str(), nullptr, &pidl, 0, nullptr)) || !pidl) {
-            continue;
-        }
-        if (!parentFolder) {
-            PCUITEMID_CHILD child = nullptr;
-            if (FAILED(SHBindToParent(pidl, IID_PPV_ARGS(&parentFolder), &child)) || !parentFolder) {
-                CoTaskMemFree(pidl);
-                continue;
-            }
-            fullPidls.push_back(pidl);
-            childPidls.push_back(ILFindLastID(pidl));
-        } else {
-            fullPidls.push_back(pidl);
-            childPidls.push_back(ILFindLastID(pidl));
-        }
-    }
-
-    auto freePidls = [&]() {
-        for (PIDLIST_ABSOLUTE p : fullPidls) CoTaskMemFree(p);
+    enum Cmd {
+        kCmdOpen = 1,
+        kCmdAdmin = 2,
+        kCmdOpenLocation = 3,
+        kCmdCut = 4,
+        kCmdCopy = 5,
+        kCmdCopyPath = 6,
+        kCmdRename = 7,
+        kCmdDelete = 8,
+        kCmdProperties = 9,
     };
 
-    if (!parentFolder || childPidls.empty()) {
-        freePidls();
-        return;
+    bool single = (indices.size() == 1);
+    const DesktopItem& lead = m_items[indices[0]];
+
+    AppendMenuW(menu, MF_STRING, kCmdOpen, L"Ouvrir");
+    SetMenuDefaultItem(menu, kCmdOpen, FALSE);
+    if (single && IsExecutableItem(lead)) {
+        AppendMenuW(menu, MF_STRING, kCmdAdmin, L"Ex\u00e9cuter en tant qu'administrateur");
+    }
+    if (single && !lead.isRecycleBin) {
+        AppendMenuW(menu, MF_STRING, kCmdOpenLocation, L"Ouvrir l'emplacement du fichier");
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kCmdCut, L"Couper\tCtrl+X");
+    AppendMenuW(menu, MF_STRING, kCmdCopy, L"Copier\tCtrl+C");
+    AppendMenuW(menu, MF_STRING, kCmdCopyPath, L"Copier en tant que chemin");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    if (single && !lead.isRecycleBin) {
+        AppendMenuW(menu, MF_STRING, kCmdRename, L"Renommer\tF2");
+    }
+    AppendMenuW(menu, MF_STRING, kCmdDelete, L"Supprimer\tSuppr");
+    if (single && !lead.isRecycleBin) {
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, kCmdProperties, L"Propri\u00e9t\u00e9s");
     }
 
-    ComPtr<IContextMenu> cm;
-    if (FAILED(parentFolder->GetUIObjectOf(m_parent, static_cast<UINT>(childPidls.size()),
-                                           childPidls.data(), IID_IContextMenu, nullptr,
-                                           reinterpret_cast<void**>(cm.GetAddressOf()))) ||
-        !cm) {
-        freePidls();
-        return;
-    }
-
-    HMENU menu = CreatePopupMenu();
-    if (!menu) {
-        freePidls();
-        return;
-    }
+    int cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, screenPt.x, screenPt.y, m_parent, nullptr);
+    DestroyMenu(menu);
 
     bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-    UINT flags = CMF_NORMAL | CMF_CANRENAME | (shift ? CMF_EXTENDEDVERBS : 0);
-    if (SUCCEEDED(cm->QueryContextMenu(menu, 0, 1, 0x7FFF, flags))) {
-        ComPtr<IContextMenu2> cm2;
-        ComPtr<IContextMenu3> cm3;
-        cm.As(&cm2);
-        cm.As(&cm3);
-        m_activeCm2 = cm2.Get();
-        m_activeCm3 = cm3.Get();
-
-        int cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, screenPt.x, screenPt.y, m_parent, nullptr);
-
-        m_activeCm2 = nullptr;
-        m_activeCm3 = nullptr;
-
-        if (cmd > 0) {
-            char verbA[128]{};
-            bool isRename = false;
-            if (SUCCEEDED(cm->GetCommandString(static_cast<UINT_PTR>(cmd - 1), GCS_VERBA, nullptr,
-                                               verbA, ARRAYSIZE(verbA)))) {
-                isRename = (_stricmp(verbA, "rename") == 0);
-            }
-            if (isRename && indices.size() == 1) {
-                DestroyMenu(menu);
-                freePidls();
-                SetFocus(m_list);
-                ListView_EditLabel(m_list, indices[0]);
-                return;
-            }
-
-            CMINVOKECOMMANDINFOEX ci{};
-            ci.cbSize = sizeof(ci);
-            ci.fMask = CMIC_MASK_PTINVOKE | CMIC_MASK_UNICODE;
-            ci.hwnd = m_parent;
-            ci.lpVerb = MAKEINTRESOURCEA(cmd - 1);
-            ci.lpVerbW = MAKEINTRESOURCEW(cmd - 1);
-            ci.nShow = SW_SHOWNORMAL;
-            ci.ptInvoke = screenPt;
-            cm->InvokeCommand(reinterpret_cast<LPCMINVOKECOMMANDINFO>(&ci));
-        }
+    switch (cmd) {
+        case kCmdOpen:
+            OpenSelectedItems();
+            break;
+        case kCmdAdmin:
+            if (single) OpenItemAsAdmin(lead);
+            break;
+        case kCmdOpenLocation:
+            if (single) OpenItemLocation(lead);
+            break;
+        case kCmdCut:
+            CopySelectedToClipboard(true);
+            break;
+        case kCmdCopy:
+            CopySelectedToClipboard(false);
+            break;
+        case kCmdCopyPath:
+            CopyPathToClipboard(indices);
+            break;
+        case kCmdRename:
+            BeginRenameSelected();
+            break;
+        case kCmdDelete:
+            DeleteSelectedItems(shift);
+            break;
+        case kCmdProperties:
+            if (single) OpenItemProperties(lead);
+            break;
     }
-
-    DestroyMenu(menu);
-    freePidls();
 }
 
 void DesktopIcons::CreateNewFolder() {
@@ -684,16 +867,18 @@ void DesktopIcons::ShowBackgroundMenu(POINT screenPt) {
 
     enum Cmd {
         kCmdRefresh = 1,
-        kCmdToggleIcons = 2,
-        kCmdResetGrid = 3,
-        kCmdNewFolder = 4,
-        kCmdNewText = 5,
-        kCmdOpenDesktopFolder = 6,
-        kCmdDisplaySettings = 7,
-        kCmdPersonalize = 8,
+        kCmdPaste = 2,
+        kCmdNewFolder = 3,
+        kCmdNewText = 4,
+        kCmdToggleIcons = 5,
+        kCmdResetGrid = 6,
+        kCmdOpenDesktopFolder = 7,
+        kCmdDisplaySettings = 8,
+        kCmdPersonalize = 9,
     };
 
-    AppendMenuW(menu, MF_STRING, kCmdRefresh, L"Actualiser");
+    AppendMenuW(menu, MF_STRING, kCmdRefresh, L"Actualiser\tF5");
+    AppendMenuW(menu, MF_STRING | (ClipboardHasFiles() ? 0 : MF_GRAYED), kCmdPaste, L"Coller\tCtrl+V");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kCmdNewFolder, L"Nouveau dossier");
     AppendMenuW(menu, MF_STRING, kCmdNewText, L"Nouveau document texte");
@@ -712,17 +897,20 @@ void DesktopIcons::ShowBackgroundMenu(POINT screenPt) {
         case kCmdRefresh:
             Refresh();
             break;
-        case kCmdToggleIcons:
-            ToggleIconsVisible();
-            break;
-        case kCmdResetGrid:
-            ResetIconLayout();
+        case kCmdPaste:
+            PasteFromClipboard();
             break;
         case kCmdNewFolder:
             CreateNewFolder();
             break;
         case kCmdNewText:
             CreateNewTextFile();
+            break;
+        case kCmdToggleIcons:
+            ToggleIconsVisible();
+            break;
+        case kCmdResetGrid:
+            ResetIconLayout();
             break;
         case kCmdOpenDesktopFolder:
             if (!m_userDesktop.empty()) {
@@ -738,23 +926,193 @@ void DesktopIcons::ShowBackgroundMenu(POINT screenPt) {
     }
 }
 
+void DesktopIcons::BeginDrag(int leadIndex, POINT startListClientPt) {
+    if (!m_list || !m_parent || m_dragging) return;
+    if (leadIndex < 0 || leadIndex >= static_cast<int>(m_items.size())) return;
+
+    m_dragIndices.clear();
+    int idx = -1;
+    while ((idx = ListView_GetNextItem(m_list, idx, LVNI_SELECTED)) != -1) {
+        m_dragIndices.push_back(idx);
+    }
+    if (std::find(m_dragIndices.begin(), m_dragIndices.end(), leadIndex) == m_dragIndices.end()) {
+        m_dragIndices.push_back(leadIndex);
+    }
+    if (m_dragIndices.empty()) return;
+
+    POINT origin{};
+    m_dragImage = ListView_CreateDragImage(m_list, leadIndex, &origin);
+    if (m_dragImage) {
+        int hx = std::clamp(static_cast<int>(startListClientPt.x - origin.x), 0, m_cellW);
+        int hy = std::clamp(static_cast<int>(startListClientPt.y - origin.y), 0, m_cellH);
+        ImageList_BeginDrag(m_dragImage, 0, hx, hy);
+        ImageList_DragEnter(m_list, startListClientPt.x, startListClientPt.y);
+    }
+
+    m_dragStartClient = startListClientPt;
+    m_dragging = true;
+    SetCapture(m_parent);
+}
+
+void DesktopIcons::UpdateDrag() {
+    if (!m_dragging || !m_list) return;
+    POINT spt{};
+    if (!GetCursorPos(&spt)) return;
+    ScreenToClient(m_list, &spt);
+    if (m_dragImage) {
+        ImageList_DragMove(spt.x, spt.y);
+    }
+}
+
+void DesktopIcons::FinishDrag(bool cancel) {
+    if (!m_dragging) return;
+    m_dragging = false;
+
+    if (m_dragImage) {
+        ImageList_DragLeave(m_list);
+        ImageList_EndDrag();
+        ImageList_Destroy(m_dragImage);
+        m_dragImage = nullptr;
+    }
+    if (GetCapture() == m_parent) {
+        ReleaseCapture();
+    }
+
+    if (cancel || !m_list || m_dragIndices.empty()) {
+        m_dragIndices.clear();
+        return;
+    }
+
+    POINT dropScreen{};
+    GetCursorPos(&dropScreen);
+    POINT dropPt = dropScreen;
+    ScreenToClient(m_list, &dropPt);
+
+    // Drop onto Recycle Bin or a Folder icon
+    LVHITTESTINFO ht{};
+    ht.pt = dropPt;
+    int targetIdx = ListView_HitTest(m_list, &ht);
+    if (targetIdx >= 0 && targetIdx < static_cast<int>(m_items.size()) &&
+        std::find(m_dragIndices.begin(), m_dragIndices.end(), targetIdx) == m_dragIndices.end()) {
+        const DesktopItem& target = m_items[targetIdx];
+        if (target.isRecycleBin) {
+            m_dragIndices.clear();
+            DeleteSelectedItems((GetKeyState(VK_SHIFT) & 0x8000) != 0);
+            return;
+        }
+        if (target.isFolder) {
+            std::wstring multi;
+            for (int i : m_dragIndices) {
+                if (i >= 0 && i < static_cast<int>(m_items.size()) && !m_items[i].isRecycleBin) {
+                    multi += m_items[i].fullPath;
+                    multi.push_back(L'\0');
+                }
+            }
+            if (!multi.empty()) {
+                multi.push_back(L'\0');
+                std::wstring dst = target.fullPath + L'\0' + L'\0';
+                SHFILEOPSTRUCTW op{};
+                op.hwnd = m_parent;
+                op.wFunc = FO_MOVE;
+                op.pFrom = multi.c_str();
+                op.pTo = dst.c_str();
+                op.fFlags = FOF_RENAMEONCOLLISION;
+                m_dragIndices.clear();
+                if (SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted) {
+                    Refresh();
+                }
+                return;
+            }
+        }
+    }
+
+    RECT rc{};
+    GetClientRect(m_list, &rc);
+    int listW = std::max(m_cellW, static_cast<int>(rc.right - rc.left));
+    int listH = std::max(m_cellH, static_cast<int>(rc.bottom - rc.top));
+    int maxCols = std::max(1, listW / m_cellW);
+    int maxRows = std::max(1, listH / m_cellH);
+
+    std::set<int> dragSet(m_dragIndices.begin(), m_dragIndices.end());
+    std::set<std::pair<int, int>> occupied;
+    for (size_t i = 0; i < m_items.size(); i++) {
+        if (dragSet.count(static_cast<int>(i))) continue;
+        POINT pt{};
+        if (ListView_GetItemPosition(m_list, static_cast<int>(i), &pt)) {
+            occupied.insert(PixelToCell(pt, maxCols, maxRows));
+        }
+    }
+
+    int dx = dropPt.x - m_dragStartClient.x;
+    int dy = dropPt.y - m_dragStartClient.y;
+
+    for (int i : m_dragIndices) {
+        if (i < 0 || i >= static_cast<int>(m_items.size())) continue;
+        POINT orig{};
+        if (!ListView_GetItemPosition(m_list, i, &orig)) continue;
+        auto wanted = PixelToCell(POINT{orig.x + dx, orig.y + dy}, maxCols, maxRows);
+
+        std::pair<int, int> chosen = wanted;
+        if (occupied.count(chosen)) {
+            bool found = false;
+            int maxRadius = std::max(maxCols, maxRows);
+            for (int r = 1; r <= maxRadius && !found; r++) {
+                int bestDist = 1'000'000;
+                for (int dc = -r; dc <= r; dc++) {
+                    for (int dr = -r; dr <= r; dr++) {
+                        int nc = wanted.first + dc;
+                        int nr = wanted.second + dr;
+                        if (nc < 0 || nr < 0 || nc >= maxCols || nr >= maxRows) continue;
+                        if (!occupied.count({nc, nr})) {
+                            int dist2 = dc * dc + dr * dr;
+                            if (dist2 < bestDist) {
+                                bestDist = dist2;
+                                chosen = {nc, nr};
+                                found = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        occupied.insert(chosen);
+        POINT destPx = CellToPixel(chosen.first, chosen.second);
+        ListView_SetItemPosition32(m_list, i, destPx.x, destPx.y);
+        std::wstring key = m_items[i].isRecycleBin ? L"::recycle_bin::" : ToLower(m_items[i].fullPath);
+        m_savedPos[key] = destPx;
+    }
+
+    m_dragIndices.clear();
+    SavePositions();
+    InvalidateRect(m_list, nullptr, TRUE);
+}
+
 bool DesktopIcons::HandleParentMessage(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam, LRESULT* outResult) {
     if (!m_parent || hWnd != m_parent) return false;
 
-    if (m_activeCm3) {
-        if (msg == WM_INITMENUPOPUP || msg == WM_DRAWITEM || msg == WM_MEASUREITEM || msg == WM_MENUCHAR) {
-            LRESULT res = 0;
-            if (SUCCEEDED(m_activeCm3->HandleMenuMsg2(msg, wParam, lParam, &res))) {
-                if (outResult) *outResult = res;
+    if (m_dragging) {
+        switch (msg) {
+            case WM_MOUSEMOVE:
+                UpdateDrag();
+                if (outResult) *outResult = 0;
                 return true;
-            }
-        }
-    } else if (m_activeCm2) {
-        if (msg == WM_INITMENUPOPUP || msg == WM_DRAWITEM || msg == WM_MEASUREITEM) {
-            if (SUCCEEDED(m_activeCm2->HandleMenuMsg(msg, wParam, lParam))) {
-                if (outResult) *outResult = (msg == WM_MEASUREITEM || msg == WM_DRAWITEM) ? TRUE : 0;
+            case WM_LBUTTONUP:
+                FinishDrag(false);
+                if (outResult) *outResult = 0;
                 return true;
-            }
+            case WM_RBUTTONDOWN:
+            case WM_CAPTURECHANGED:
+            case WM_CANCELMODE:
+                FinishDrag(true);
+                if (outResult) *outResult = 0;
+                return true;
+            case WM_KEYDOWN:
+                if (wParam == VK_ESCAPE) {
+                    FinishDrag(true);
+                    if (outResult) *outResult = 0;
+                    return true;
+                }
+                break;
         }
     }
 
@@ -832,6 +1190,13 @@ bool DesktopIcons::HandleParentMessage(HWND hWnd, UINT msg, WPARAM wParam, LPARA
                     if (outResult) *outResult = 0;
                     return true;
 
+                case LVN_BEGINDRAG: {
+                    auto* nmlv = reinterpret_cast<NMLISTVIEW*>(lParam);
+                    BeginDrag(nmlv->iItem, nmlv->ptAction);
+                    if (outResult) *outResult = 0;
+                    return true;
+                }
+
                 case NM_RELEASEDCAPTURE:
                     SetTimer(m_parent, kSavePositionsTimerId, 300, nullptr);
                     return false;
@@ -868,7 +1233,9 @@ bool DesktopIcons::HandleParentMessage(HWND hWnd, UINT msg, WPARAM wParam, LPARA
                     auto* kd = reinterpret_cast<NMLVKEYDOWN*>(lParam);
                     bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
                     bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-                    if (kd->wVKey == VK_RETURN) {
+                    if (kd->wVKey == VK_ESCAPE && m_dragging) {
+                        FinishDrag(true);
+                    } else if (kd->wVKey == VK_RETURN) {
                         OpenSelectedItems();
                     } else if (kd->wVKey == VK_F2) {
                         BeginRenameSelected();
@@ -878,6 +1245,12 @@ bool DesktopIcons::HandleParentMessage(HWND hWnd, UINT msg, WPARAM wParam, LPARA
                         Refresh();
                     } else if (ctrl && kd->wVKey == 'A') {
                         ListView_SetItemState(m_list, -1, LVIS_SELECTED, LVIS_SELECTED);
+                    } else if (ctrl && kd->wVKey == 'C') {
+                        CopySelectedToClipboard(false);
+                    } else if (ctrl && kd->wVKey == 'X') {
+                        CopySelectedToClipboard(true);
+                    } else if (ctrl && kd->wVKey == 'V') {
+                        PasteFromClipboard();
                     }
                     if (outResult) *outResult = 0;
                     return true;
