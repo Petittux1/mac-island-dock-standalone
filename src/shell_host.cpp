@@ -403,60 +403,86 @@ void ShellHost::DestroyWallpaperWindows() {
         }
     }
     m_wallpaperWnds.clear();
+    m_monitorLayouts.clear();
 }
 
 void ShellHost::SyncWallpaperWindows() {
-    DestroyWallpaperWindows();
-    HINSTANCE hInst = GetModuleHandleW(nullptr);
-    struct WpCtx {
-        HINSTANCE hInst;
-        ShellHost* self;
-        std::vector<HWND>* out;
-        HWND primaryHwnd = nullptr;
-        float primaryDpi = 1.0f;
-        HWND fallbackHwnd = nullptr;
-        float fallbackDpi = 1.0f;
-    } ctx{hInst, this, &m_wallpaperWnds};
-
+    std::vector<WallpaperMonitorLayout> current;
     EnumDisplayMonitors(
         nullptr, nullptr,
         [](HMONITOR hMon, HDC, LPRECT rc, LPARAM lp) -> BOOL {
             if (!rc) return TRUE;
-            auto* c = reinterpret_cast<WpCtx*>(lp);
-            int x = rc->left;
-            int y = rc->top;
             int w = rc->right - rc->left;
             int h = rc->bottom - rc->top;
             if (w <= 0 || h <= 0) return TRUE;
-            HWND hw = CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                L"MacIslandDock_Wallpaper", L"", WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN,
-                x, y, w, h, nullptr, nullptr, c->hInst, c->self);
-            if (hw) {
-                // Re-assert exact physical coordinates under mixed-DPI setups
-                SetWindowPos(hw, HWND_BOTTOM, x, y, w, h, SWP_NOACTIVATE);
-                c->out->push_back(hw);
-
-                UINT dx = 96, dy = 96;
-                if (FAILED(GetDpiForMonitor(hMon, MDT_EFFECTIVE_DPI, &dx, &dy)) || dx == 0) {
-                    dx = 96;
-                }
-                float dpiScale = dx / 96.0f;
-                MONITORINFO mi{sizeof(mi)};
-                if (GetMonitorInfoW(hMon, &mi) && (mi.dwFlags & MONITORINFOF_PRIMARY)) {
-                    c->primaryHwnd = hw;
-                    c->primaryDpi = dpiScale;
-                } else if (!c->fallbackHwnd) {
-                    c->fallbackHwnd = hw;
-                    c->fallbackDpi = dpiScale;
-                }
+            auto* out = reinterpret_cast<std::vector<WallpaperMonitorLayout>*>(lp);
+            UINT dx = 96, dy = 96;
+            if (FAILED(GetDpiForMonitor(hMon, MDT_EFFECTIVE_DPI, &dx, &dy)) || dx == 0) {
+                dx = 96;
             }
+            MONITORINFO mi{sizeof(mi)};
+            bool isPrimary = (GetMonitorInfoW(hMon, &mi) && (mi.dwFlags & MONITORINFOF_PRIMARY));
+            out->push_back(WallpaperMonitorLayout{hMon, *rc, dx, isPrimary});
             return TRUE;
         },
-        reinterpret_cast<LPARAM>(&ctx));
+        reinterpret_cast<LPARAM>(&current));
 
-    HWND target = ctx.primaryHwnd ? ctx.primaryHwnd : ctx.fallbackHwnd;
-    float targetDpi = ctx.primaryHwnd ? ctx.primaryDpi : ctx.fallbackDpi;
+    if (!m_wallpaperWnds.empty() && current.size() == m_monitorLayouts.size()) {
+        bool same = true;
+        for (size_t i = 0; i < current.size(); i++) {
+            const auto& a = current[i];
+            const auto& b = m_monitorLayouts[i];
+            if (a.monitor != b.monitor || a.dpi != b.dpi || a.primary != b.primary ||
+                !EqualRect(&a.rect, &b.rect)) {
+                same = false;
+                break;
+            }
+        }
+        if (same) {
+            return;
+        }
+    }
+
+    DestroyWallpaperWindows();
+    ReleaseWallpaperCache();
+    EnsureWallpaperLoaded();
+
+    HINSTANCE hInst = GetModuleHandleW(nullptr);
+    HWND primaryHwnd = nullptr;
+    float primaryDpi = 1.0f;
+    HWND fallbackHwnd = nullptr;
+    float fallbackDpi = 1.0f;
+
+    for (const auto& mon : current) {
+        int x = mon.rect.left;
+        int y = mon.rect.top;
+        int w = mon.rect.right - mon.rect.left;
+        int h = mon.rect.bottom - mon.rect.top;
+        HWND hw = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            L"MacIslandDock_Wallpaper", L"", WS_POPUP | WS_CLIPCHILDREN,
+            x, y, w, h, nullptr, nullptr, hInst, this);
+        if (hw) {
+            // Re-assert exact physical coordinates under mixed-DPI setups before first paint
+            SetWindowPos(hw, HWND_BOTTOM, x, y, w, h, SWP_NOACTIVATE);
+            ShowWindow(hw, SW_SHOWNA);
+            UpdateWindow(hw);
+            m_wallpaperWnds.push_back(hw);
+
+            float dpiScale = mon.dpi / 96.0f;
+            if (mon.primary) {
+                primaryHwnd = hw;
+                primaryDpi = dpiScale;
+            } else if (!fallbackHwnd) {
+                fallbackHwnd = hw;
+                fallbackDpi = dpiScale;
+            }
+        }
+    }
+    m_monitorLayouts = std::move(current);
+
+    HWND target = primaryHwnd ? primaryHwnd : fallbackHwnd;
+    float targetDpi = primaryHwnd ? primaryDpi : fallbackDpi;
     if (target) {
         m_primaryWallpaperWnd = target;
         m_desktopIcons.Attach(target, targetDpi);
@@ -471,6 +497,7 @@ bool ShellHost::StartShellWindows() {
     wpc.lpfnWndProc = WallpaperWndProc;
     wpc.hInstance = hInst;
     wpc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wpc.hbrBackground = CreateSolidBrush(RGB(18, 20, 26));
     wpc.lpszClassName = L"MacIslandDock_Wallpaper";
     RegisterClassExW(&wpc);
 
@@ -500,6 +527,17 @@ void ShellHost::UnregisterShellHotkeys() {
 
 void ShellHost::LaunchStartupAppsAsync() {
     if (!m_shellMode) return;
+    WCHAR sysDir[MAX_PATH]{};
+    if (GetSystemDirectoryW(sysDir, ARRAYSIZE(sysDir))) {
+        std::wstring sar = std::wstring(sysDir) + L"\\ShellAppRuntime.exe";
+        if (GetFileAttributesW(sar.c_str()) != INVALID_FILE_ATTRIBUTES ||
+            IsProcessRunningByName(L"ShellAppRuntime.exe")) {
+            // On Windows 11 24H2+, ShellAppRuntime.exe (started in EnsureInputMethodHostAsync)
+            // already executes Windows' native Run/Startup entries; running our own copy
+            // causes duplicate startup apps (2x Weixin, 2x QQ, 2x SecurityHealthSystray, etc.).
+            return;
+        }
+    }
     if (m_startupMutex) return;
     m_startupMutex = CreateMutexW(nullptr, TRUE, L"Local\\MacIslandDockStartupDone");
     if (!m_startupMutex || GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -1037,7 +1075,6 @@ LRESULT CALLBACK ShellHost::TrayWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPAR
             self->AdjustSystemVolume(static_cast<int>(wParam));
             return 0;
         case WM_APP_SYNC_WALLPAPER:
-            self->ReleaseWallpaperCache();
             self->SyncWallpaperWindows();
             return 0;
         case WM_TIMER:

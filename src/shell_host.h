@@ -44,6 +44,13 @@ class ShellHost {
                                          LONG idObject, LONG idChild,
                                          DWORD dwEventThread, DWORD dwmsEventTime);
 
+    struct WallpaperMonitorLayout {
+        HMONITOR monitor = nullptr;
+        RECT rect{};
+        UINT dpi = 96;
+        bool primary = false;
+    };
+
     bool m_shellMode = false;
     bool m_hideTaskbar = false;
     bool m_taskbarBroadcastDone = false;
@@ -54,6 +61,7 @@ class ShellHost {
     HWND m_trayWnd = nullptr;
     HWND m_trayNotifyWnd = nullptr;
     std::vector<HWND> m_wallpaperWnds;
+    std::vector<WallpaperMonitorLayout> m_monitorLayouts;
     HWND m_primaryWallpaperWnd = nullptr;
     DesktopIcons m_desktopIcons;
     HHOOK m_kbHook = nullptr;

@@ -234,9 +234,6 @@ bool DesktopIcons::Attach(HWND parentWallpaperWnd, float dpiScale) {
     int h = std::max(100, static_cast<int>(rc.bottom - rc.top) - mt - mb);
 
     DWORD style = WS_CHILD | WS_CLIPSIBLINGS | LVS_ICON | LVS_ALIGNLEFT | LVS_EDITLABELS | LVS_SHOWSELALWAYS;
-    if (!m_iconsHidden) {
-        style |= WS_VISIBLE;
-    }
     m_list = CreateWindowExW(
         0, WC_LISTVIEWW, L"", style,
         ml, mt, w, h,
@@ -266,6 +263,9 @@ bool DesktopIcons::Attach(HWND parentWallpaperWnd, float dpiScale) {
     DragAcceptFiles(m_list, TRUE);
 
     Refresh();
+    if (!m_iconsHidden) {
+        ShowWindow(m_list, SW_SHOWNA);
+    }
     StartWatcher();
     return true;
 }
