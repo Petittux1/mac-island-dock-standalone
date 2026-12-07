@@ -36,6 +36,20 @@ constexpr UINT_PTR kRefreshDebounceTimerId = 103;
 constexpr UINT_PTR kTriggerHidePollId = 104;
 constexpr UINT WM_APP_DOCK_VSYNC = WM_APP + 201;
 
+bool IsIslandPanelOpen() {
+    HWND prev = nullptr;
+    while (HWND w = FindWindowExW(nullptr, prev, L"WindhawkMacIslandDockPanel", nullptr)) {
+        if (IsWindowVisible(w)) {
+            RECT r{};
+            if (GetWindowRect(w, &r) && (r.right - r.left) > 40 && (r.bottom - r.top) > 40) {
+                return true;
+            }
+        }
+        prev = w;
+    }
+    return false;
+}
+
 double QpcSeconds() {
     static double freq = [] {
         LARGE_INTEGER f{};
@@ -866,6 +880,18 @@ HMONITOR StandaloneDock::TargetMonitor() const {
 
 bool StandaloneDock::IsFullscreenOnMonitor(HMONITOR mon) const {
     if (!m_cfg.fullscreenGuard || !mon) return false;
+    if (IsIslandPanelOpen()) return false;
+
+    HWND fg = GetForegroundWindow();
+    if (fg) {
+        WCHAR fgCls[64]{};
+        if (GetClassNameW(fg, fgCls, ARRAYSIZE(fgCls)) &&
+            (wcsncmp(fgCls, L"MacIslandDock_", 14) == 0 ||
+             wcsncmp(fgCls, L"WindhawkMacIslandDock", 21) == 0)) {
+            return false;
+        }
+    }
+
     MONITORINFO mi{sizeof(mi)};
     if (!GetMonitorInfoW(mon, &mi)) return false;
 
@@ -891,7 +917,7 @@ bool StandaloneDock::IsFullscreenOnMonitor(HMONITOR mon) const {
                wr.right >= mi.rcMonitor.right && wr.bottom >= mi.rcMonitor.bottom;
     };
 
-    if (isFullscreenCandidate(GetForegroundWindow())) return true;
+    if (isFullscreenCandidate(fg)) return true;
     POINT mid{(mi.rcMonitor.left + mi.rcMonitor.right) / 2,
               (mi.rcMonitor.top + mi.rcMonitor.bottom) / 2};
     HWND midWnd = WindowFromPoint(mid);
@@ -943,11 +969,29 @@ void StandaloneDock::UpdateTriggerWindow() {
         reinterpret_cast<LPARAM>(&ctx));
 }
 
-void StandaloneDock::ShowDock() {
+void StandaloneDock::OnStartKeyPressed() {
+    if (!m_hwnd) return;
+    if (IsIslandPanelOpen()) {
+        // Launcher is currently open and about to toggle closed
+        m_startSummonUntil = 0.0;
+        if (m_cfg.autoHide && !m_mouseInside && !m_menuOpen) {
+            KillTimer(m_hwnd, kHideDelayTimerId);
+            KillTimer(m_hwnd, kTriggerHidePollId);
+            m_dockTargetVisible = false;
+            StartAnimTimer();
+        }
+        return;
+    }
+    // Launcher is about to open: force-show Dock over fullscreen games and hold while panel stays open
+    m_startSummonUntil = QpcSeconds() + 1.2;
+    ShowDock(true);
+}
+
+void StandaloneDock::ShowDock(bool bypassFullscreen) {
     KillTimer(m_hwnd, kHideDelayTimerId);
     HMONITOR prevMon = m_monitor;
     m_monitor = TargetMonitor();
-    if (IsFullscreenOnMonitor(m_monitor)) {
+    if (!bypassFullscreen && IsFullscreenOnMonitor(m_monitor)) {
         return;
     }
     RefreshDxgiOutput();
@@ -1437,7 +1481,11 @@ void StandaloneDock::OnMouseLeave() {
     m_mouseX = -10000.0f;
     HideTooltip();
     StartAnimTimer();
-    ScheduleHide();
+    if (!IsIslandPanelOpen() && QpcSeconds() >= m_startSummonUntil) {
+        ScheduleHide();
+    } else if (m_cfg.autoHide) {
+        SetTimer(m_hwnd, kTriggerHidePollId, 180, nullptr);
+    }
 }
 
 void StandaloneDock::LaunchTarget(const std::wstring& target, const std::wstring& args, int itemIdx, bool asAdmin) {
@@ -1462,6 +1510,7 @@ void StandaloneDock::OnClick(int x, int y, bool middleButton) {
         StandaloneIslandTriggerLauncher();
         return;
     }
+    m_startSummonUntil = 0.0;
     if (middleButton || item.windows.empty()) {
         LaunchTarget(item.target, item.args, idx);
         return;
@@ -1639,6 +1688,12 @@ LRESULT CALLBACK StandaloneDock::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPA
         case WM_TIMER:
             if (wParam == kHideDelayTimerId) {
                 KillTimer(hWnd, kHideDelayTimerId);
+                if (IsIslandPanelOpen() || QpcSeconds() < self->m_startSummonUntil) {
+                    if (self->m_cfg.autoHide) {
+                        SetTimer(hWnd, kTriggerHidePollId, 180, nullptr);
+                    }
+                    return 0;
+                }
                 if (!self->m_mouseInside && !self->m_menuOpen && self->m_cfg.autoHide) {
                     self->m_dockTargetVisible = false;
                     self->StartAnimTimer();
@@ -1659,6 +1714,7 @@ LRESULT CALLBACK StandaloneDock::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPA
             if (wParam == kTriggerHidePollId) {
                 POINT pt{};
                 if (GetCursorPos(&pt) && self->m_dockVisible) {
+                    bool heldOpen = IsIslandPanelOpen() || QpcSeconds() < self->m_startSummonUntil;
                     RECT activeRc{
                         self->m_winX + static_cast<int>(std::floor((self->m_pillLeft - 16.0f) * self->m_dpiScale)),
                         self->m_winY + static_cast<int>(std::floor((self->m_pillTop - 32.0f) * self->m_dpiScale)),
@@ -1666,13 +1722,15 @@ LRESULT CALLBACK StandaloneDock::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPA
                         self->m_winY + self->m_winHeight
                     };
                     if (!PtInRect(&activeRc, pt) && !self->m_menuOpen) {
-                        KillTimer(hWnd, kTriggerHidePollId);
                         self->m_mouseInside = false;
                         self->m_hoverIdx = -1;
                         self->m_mouseX = -10000.0f;
                         self->HideTooltip();
                         self->StartAnimTimer();
-                        self->ScheduleHide();
+                        if (!heldOpen) {
+                            KillTimer(hWnd, kTriggerHidePollId);
+                            self->ScheduleHide();
+                        }
                     }
                 } else {
                     KillTimer(hWnd, kTriggerHidePollId);

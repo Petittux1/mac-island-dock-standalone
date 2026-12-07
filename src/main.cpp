@@ -113,6 +113,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     if (!noDock) {
         g_activeDock = &dock;
         dock.Start();
+        shell.SetOnStartKey([&dock]() { dock.OnStartKeyPressed(); });
     }
 
     if (shellMode && !noStartup) {

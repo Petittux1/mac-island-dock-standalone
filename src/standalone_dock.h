@@ -19,6 +19,7 @@ class StandaloneDock {
     void Stop();
     void ReloadSettings();
     void OnDisplayChange();
+    void OnStartKeyPressed();
     HWND Window() const { return m_hwnd; }
 
    private:
@@ -97,7 +98,7 @@ class StandaloneDock {
     HMONITOR TargetMonitor() const;
     bool IsFullscreenOnMonitor(HMONITOR mon) const;
     void UpdateTriggerWindow();
-    void ShowDock();
+    void ShowDock(bool bypassFullscreen = false);
     void ScheduleHide();
 
     void OnMouseMove(int x, int y);
@@ -141,6 +142,7 @@ class StandaloneDock {
     float m_mouseX = -10000.0f;
     float m_showT = 1.0f;
     double m_lastTick = 0.0;
+    double m_startSummonUntil = 0.0;
     int m_winWidth = 0;
     int m_winHeight = 0;
     int m_winX = 0;

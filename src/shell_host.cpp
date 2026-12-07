@@ -1041,7 +1041,11 @@ LRESULT CALLBACK ShellHost::TrayWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPAR
 
     switch (msg) {
         case WM_APP_OPEN_START:
+            ClipCursor(nullptr);
             AllowSetForegroundWindow(GetCurrentProcessId());
+            if (self->m_onStartKey) {
+                self->m_onStartKey();
+            }
             StandaloneIslandTriggerLauncher();
             return 0;
         case WM_APP_ALTTAB_STEP:

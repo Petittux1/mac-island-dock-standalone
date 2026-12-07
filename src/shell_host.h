@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <atomic>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -16,6 +17,7 @@ class ShellHost {
     bool Start(bool shellMode, bool hideStockTaskbar);
     void LaunchStartupAppsAsync();
     void Stop();
+    void SetOnStartKey(std::function<void()> cb) { m_onStartKey = std::move(cb); }
 
    private:
     void HideStockTaskbars();
@@ -64,6 +66,7 @@ class ShellHost {
     std::vector<WallpaperMonitorLayout> m_monitorLayouts;
     HWND m_primaryWallpaperWnd = nullptr;
     DesktopIcons m_desktopIcons;
+    std::function<void()> m_onStartKey;
     HHOOK m_kbHook = nullptr;
     HWINEVENTHOOK m_strayHook = nullptr;
     HANDLE m_startupMutex = nullptr;
