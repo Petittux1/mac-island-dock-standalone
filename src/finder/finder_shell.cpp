@@ -810,8 +810,10 @@ bool ShowNativeShellContextMenu(
     const std::wstring& currentDir,
     const std::vector<FinderItem>& selectedItems,
     POINT screenPt,
-    bool* commandInvokedOut) {
+    bool* commandInvokedOut,
+    bool* renameRequestedOut) {
     if (commandInvokedOut) *commandInvokedOut = false;
+    if (renameRequestedOut) *renameRequestedOut = false;
     if (!owner || selectedItems.empty()) return false;
 
     ComPtr<IShellFolder> desktop;
@@ -873,6 +875,9 @@ bool ShowNativeShellContextMenu(
     if (!hMenu) return false;
 
     UINT flags = CMF_NORMAL | CMF_EXPLORE;
+    if (selectedItems.size() == 1 && IsRealDirectoryPath(currentDir)) {
+        flags |= CMF_CANRENAME;
+    }
     if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) {
         flags |= CMF_EXTENDEDVERBS;
     }
@@ -903,29 +908,46 @@ bool ShowNativeShellContextMenu(
     hostState.cm3 = nullptr;
 
     if (cmd >= 1 && cmd <= 0x7FFF) {
-        if (commandInvokedOut) *commandInvokedOut = true;
-        std::string ansiDir;
-        if (IsRealDirectoryPath(currentDir)) {
-            int n = WideCharToMultiByte(CP_ACP, 0, currentDir.c_str(), -1, nullptr, 0, nullptr, nullptr);
-            if (n > 1) {
-                ansiDir.resize(static_cast<size_t>(n));
-                WideCharToMultiByte(CP_ACP, 0, currentDir.c_str(), -1, ansiDir.data(), n, nullptr, nullptr);
-            }
+        WCHAR verbW[128]{};
+        CHAR verbA[128]{};
+        bool isRename = false;
+        if (SUCCEEDED(cm->GetCommandString(cmd - 1, GCS_VERBW, nullptr,
+                                         reinterpret_cast<LPSTR>(verbW), ARRAYSIZE(verbW))) &&
+            _wcsicmp(verbW, L"rename") == 0) {
+            isRename = true;
+        } else if (SUCCEEDED(cm->GetCommandString(cmd - 1, GCS_VERBA, nullptr,
+                                                  verbA, ARRAYSIZE(verbA))) &&
+                   _stricmp(verbA, "rename") == 0) {
+            isRename = true;
         }
 
-        CMINVOKECOMMANDINFOEX ici{};
-        ici.cbSize = sizeof(ici);
-        ici.fMask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE | CMIC_MASK_ASYNCOK;
-        if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) ici.fMask |= CMIC_MASK_CONTROL_DOWN;
-        if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) ici.fMask |= CMIC_MASK_SHIFT_DOWN;
-        ici.hwnd = owner;
-        ici.lpVerb = MAKEINTRESOURCEA(cmd - 1);
-        ici.lpVerbW = MAKEINTRESOURCEW(cmd - 1);
-        ici.nShow = SW_SHOWNORMAL;
-        ici.ptInvoke = screenPt;
-        if (!ansiDir.empty()) ici.lpDirectory = ansiDir.c_str();
-        if (IsRealDirectoryPath(currentDir)) ici.lpDirectoryW = currentDir.c_str();
-        cm->InvokeCommand(reinterpret_cast<CMINVOKECOMMANDINFO*>(&ici));
+        if (isRename && renameRequestedOut) {
+            *renameRequestedOut = true;
+        } else {
+            if (commandInvokedOut) *commandInvokedOut = true;
+            std::string ansiDir;
+            if (IsRealDirectoryPath(currentDir)) {
+                int n = WideCharToMultiByte(CP_ACP, 0, currentDir.c_str(), -1, nullptr, 0, nullptr, nullptr);
+                if (n > 1) {
+                    ansiDir.resize(static_cast<size_t>(n));
+                    WideCharToMultiByte(CP_ACP, 0, currentDir.c_str(), -1, ansiDir.data(), n, nullptr, nullptr);
+                }
+            }
+
+            CMINVOKECOMMANDINFOEX ici{};
+            ici.cbSize = sizeof(ici);
+            ici.fMask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE | CMIC_MASK_ASYNCOK;
+            if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) ici.fMask |= CMIC_MASK_CONTROL_DOWN;
+            if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) ici.fMask |= CMIC_MASK_SHIFT_DOWN;
+            ici.hwnd = owner;
+            ici.lpVerb = MAKEINTRESOURCEA(cmd - 1);
+            ici.lpVerbW = MAKEINTRESOURCEW(cmd - 1);
+            ici.nShow = SW_SHOWNORMAL;
+            ici.ptInvoke = screenPt;
+            if (!ansiDir.empty()) ici.lpDirectory = ansiDir.c_str();
+            if (IsRealDirectoryPath(currentDir)) ici.lpDirectoryW = currentDir.c_str();
+            cm->InvokeCommand(reinterpret_cast<CMINVOKECOMMANDINFO*>(&ici));
+        }
     }
 
     if (ctxHost) DestroyWindow(ctxHost);
@@ -955,9 +977,28 @@ bool TestNativeShellContextMenu(const std::wstring& fullPath) {
     }
     HMENU hMenu = CreatePopupMenu();
     if (!hMenu) return false;
-    HRESULT hr = cm->QueryContextMenu(hMenu, 0, 1, 0x7FFF, CMF_NORMAL | CMF_EXPLORE);
+    HRESULT hr = cm->QueryContextMenu(hMenu, 0, 1, 0x7FFF, CMF_NORMAL | CMF_EXPLORE | CMF_CANRENAME);
+    bool hasRename = false;
+    if (SUCCEEDED(hr)) {
+        int cnt = GetMenuItemCount(hMenu);
+        for (int i = 0; i < cnt; i++) {
+            UINT id = GetMenuItemID(hMenu, i);
+            if (id < 1 || id > 0x7FFF) continue;
+            WCHAR caption[128]{};
+            if (GetMenuStringW(hMenu, i, caption, ARRAYSIZE(caption), MF_BYPOSITION) > 0 &&
+                (wcsstr(caption, L"\u91cd\u547d\u540d") || wcsstr(caption, L"Rename"))) {
+                WCHAR vw[64]{};
+                if (SUCCEEDED(cm->GetCommandString(id - 1, GCS_VERBW, nullptr,
+                                                 reinterpret_cast<LPSTR>(vw), ARRAYSIZE(vw))) &&
+                    _wcsicmp(vw, L"rename") == 0) {
+                    hasRename = true;
+                    break;
+                }
+            }
+        }
+    }
     DestroyMenu(hMenu);
-    return SUCCEEDED(hr);
+    return SUCCEEDED(hr) && hasRename;
 }
 
 bool OpenItemDefault(HWND owner, const FinderItem& item) {

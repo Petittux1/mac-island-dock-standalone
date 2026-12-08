@@ -1664,6 +1664,7 @@ void MacFinderWindow::RenameSelection() {
     if (!tab || IsVirtualThisPc(tab->currentPath) || IsVirtualRecycleBin(tab->currentPath)) return;
     int idx = ListView_GetNextItem(m_list, -1, LVNI_SELECTED);
     if (idx >= 0) {
+        SetForegroundWindow(m_hwnd);
         SetFocus(m_list);
         ListView_EditLabel(m_list, idx);
     }
@@ -1714,15 +1715,18 @@ void MacFinderWindow::ShowContextMenuAt(POINT screenPt) {
     m_previewGen.fetch_add(1, std::memory_order_release);
 
     bool invoked = false;
+    bool renameRequested = false;
     auto sel = GetSelectedItems();
     if (!sel.empty()) {
-        ShowNativeShellContextMenu(m_hwnd, tab->currentPath, sel, screenPt, &invoked);
+        ShowNativeShellContextMenu(m_hwnd, tab->currentPath, sel, screenPt, &invoked, &renameRequested);
     } else {
         ShowEmptyAreaMenuAt(screenPt);
     }
 
     m_inContextMenu = false;
-    if (invoked || m_pendingDirRefresh) {
+    if (renameRequested) {
+        RenameSelection();
+    } else if (invoked || m_pendingDirRefresh) {
         m_pendingDirRefresh = false;
         RefreshCurrent();
     }

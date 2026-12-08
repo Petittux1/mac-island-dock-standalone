@@ -123,7 +123,8 @@ bool ShowNativeShellContextMenu(
     const std::wstring& currentDir,
     const std::vector<FinderItem>& selectedItems,
     POINT screenPt,
-    bool* commandInvokedOut = nullptr);
+    bool* commandInvokedOut = nullptr,
+    bool* renameRequestedOut = nullptr);
 
 bool TestNativeShellContextMenu(const std::wstring& fullPath);
 
