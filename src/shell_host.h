@@ -8,6 +8,7 @@
 
 #include "alt_tab.h"
 #include "desktop_icons.h"
+#include "run_dialog.h"
 
 class ShellHost {
    public:
@@ -59,6 +60,7 @@ class ShellHost {
     std::vector<HWND> m_hiddenTaskbars;
     std::vector<HWND> m_desktopMinimized;
     AltTabSwitcher m_altTab;
+    MacRunDialog m_runDialog;
     HWND m_realExplorerTrayWnd = nullptr;
     HWND m_trayWnd = nullptr;
     HWND m_trayNotifyWnd = nullptr;

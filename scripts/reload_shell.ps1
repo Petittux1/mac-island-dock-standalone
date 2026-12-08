@@ -9,7 +9,7 @@ if (Get-Process -Name 'MacIslandDock' -ErrorAction SilentlyContinue) {
     if (Test-Path $exe) {
         & $exe --quit
     }
-    for ($i = 0; $i -lt 14; $i++) {
+    for ($i = 0; $i -lt 20; $i++) {
         Start-Sleep -Milliseconds 500
         if (-not (Get-Process -Name 'MacIslandDock' -ErrorAction SilentlyContinue)) { break }
     }

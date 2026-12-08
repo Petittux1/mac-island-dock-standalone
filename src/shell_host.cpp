@@ -293,6 +293,7 @@ void ShellHost::Stop() {
         m_kbHook = nullptr;
     }
     m_altTab.Shutdown();
+    m_runDialog.Shutdown();
     if (m_startupMutex) {
         CloseHandle(m_startupMutex);
         m_startupMutex = nullptr;
@@ -727,16 +728,9 @@ void CALLBACK ShellHost::StrayWindowProc(HWINEVENTHOOK, DWORD, HWND hwnd,
 }
 
 void ShellHost::OpenRunDialog() {
-    std::thread([]() {
-        HMODULE sh = LoadLibraryW(L"shell32.dll");
-        if (!sh) return;
-        using RunFileDlg_t = void(WINAPI*)(HWND, HICON, PCWSTR, PCWSTR, PCWSTR, UINT);
-        auto fn = reinterpret_cast<RunFileDlg_t>(GetProcAddress(sh, reinterpret_cast<PCSTR>(61)));
-        if (fn) {
-            fn(nullptr, nullptr, nullptr, nullptr, nullptr, 0);
-        }
-        FreeLibrary(sh);
-    }).detach();
+    ClipCursor(nullptr);
+    AllowSetForegroundWindow(GetCurrentProcessId());
+    m_runDialog.Show();
 }
 
 void ShellHost::ToggleDesktop() {

@@ -60,7 +60,7 @@ if ($needCore) {
 }
 
 # 3. Compile standalone C++ units
-$units = @('windhawk_shim', 'standalone_dock', 'alt_tab', 'desktop_icons', 'shell_host', 'main')
+$units = @('windhawk_shim', 'standalone_dock', 'alt_tab', 'desktop_icons', 'run_dialog', 'shell_host', 'main')
 $objs = @($coreObj)
 foreach ($u in $units) {
     $cpp = Join-Path $srcDir "$u.cpp"

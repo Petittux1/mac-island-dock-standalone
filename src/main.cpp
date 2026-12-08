@@ -2,8 +2,12 @@
 #include <commctrl.h>
 #include <objbase.h>
 #include <shellapi.h>
+#include <shlobj.h>
+#include <cstdio>
 #include <cstring>
 #include <memory>
+#include <string>
+#include <vector>
 
 #include "windhawk_shim.h"
 #include "island_core.h"
@@ -13,8 +17,127 @@
 namespace {
 
 constexpr PCWSTR kSingleInstanceMutex = L"Local\\MacIslandDockStandalone_SingleInstance";
+constexpr PCWSTR kSupervisorMutex = L"Local\\MacIslandDock_Supervisor";
+constexpr PCWSTR kStopSupervisorEvent = L"Local\\MacIslandDock_StopSupervisor";
 constexpr PCWSTR kCtrlClassName = L"MacIslandDock_Control";
 constexpr UINT WM_APP_QUERY_TRAY_COUNT = WM_APP + 205;
+
+void LogCrashLine(const std::wstring& line) {
+    PWSTR appData = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &appData)) || !appData) {
+        return;
+    }
+    std::wstring dir = std::wstring(appData) + L"\\MacIslandDock";
+    CoTaskMemFree(appData);
+    CreateDirectoryW(dir.c_str(), nullptr);
+    std::wstring path = dir + L"\\crash.log";
+
+    FILE* f = _wfopen(path.c_str(), L"a, ccs=UTF-8");
+    if (!f) return;
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    fwprintf(f, L"[%04u-%02u-%02u %02u:%02u:%02u.%03u] %ls\n",
+             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+             line.c_str());
+    fclose(f);
+}
+
+LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep) {
+    DWORD code = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionCode : 0;
+    void* addr = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionAddress : nullptr;
+    WCHAR buf[192]{};
+    swprintf_s(buf, L"Unhandled exception code=0x%08X addr=0x%p",
+               static_cast<unsigned>(code), addr);
+    LogCrashLine(buf);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+int RunSupervisor(bool noStartup, bool noDock, bool enableLog) {
+    HANDLE hSupMutex = CreateMutexW(nullptr, TRUE, kSupervisorMutex);
+    if (!hSupMutex || GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (hSupMutex) CloseHandle(hSupMutex);
+        return 0;
+    }
+
+    HANDLE hStopEvt = CreateEventW(nullptr, TRUE, FALSE, kStopSupervisorEvent);
+    if (!hStopEvt) {
+        CloseHandle(hSupMutex);
+        return 1;
+    }
+    ResetEvent(hStopEvt);
+
+    WCHAR selfPath[MAX_PATH * 2]{};
+    if (!GetModuleFileNameW(nullptr, selfPath, ARRAYSIZE(selfPath))) {
+        CloseHandle(hStopEvt);
+        CloseHandle(hSupMutex);
+        return 1;
+    }
+
+    std::vector<ULONGLONG> recentCrashes;
+    bool firstLaunch = true;
+
+    for (;;) {
+        if (WaitForSingleObject(hStopEvt, 0) == WAIT_OBJECT_0) {
+            break;
+        }
+
+        std::wstring cmd = std::wstring(L"\"") + selfPath + L"\" --shell --supervised-child";
+        if (!firstLaunch || noStartup) cmd += L" --no-startup";
+        if (noDock) cmd += L" --no-dock";
+        if (enableLog) cmd += L" --log";
+        firstLaunch = false;
+
+        STARTUPINFOW si{sizeof(si)};
+        PROCESS_INFORMATION pi{};
+        if (!CreateProcessW(selfPath, cmd.data(), nullptr, nullptr, FALSE,
+                            CREATE_DEFAULT_ERROR_MODE, nullptr, nullptr, &si, &pi)) {
+            LogCrashLine(L"Supervisor failed to spawn child process");
+            break;
+        }
+
+        HANDLE waitHandles[2] = {pi.hProcess, hStopEvt};
+        DWORD w = WaitForMultipleObjects(2, waitHandles, FALSE, INFINITE);
+        if (w == WAIT_OBJECT_0 + 1) {
+            WaitForSingleObject(pi.hProcess, 5000);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            break;
+        }
+
+        DWORD exitCode = 0;
+        GetExitCodeProcess(pi.hProcess, &exitCode);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+
+        if (exitCode == 0) {
+            break;
+        }
+
+        WCHAR msg[160]{};
+        swprintf_s(msg, L"Shell child exited unexpectedly (exit=0x%08X), restarting...",
+                   static_cast<unsigned>(exitCode));
+        LogCrashLine(msg);
+
+        ULONGLONG now = GetTickCount64();
+        recentCrashes.push_back(now);
+        std::erase_if(recentCrashes, [now](ULONGLONG t) { return (now - t) > 60000ULL; });
+        if (recentCrashes.size() >= 5) {
+            LogCrashLine(L"Too many crashes in 60s (>=5); launching explorer.exe fallback.");
+            ShellExecuteW(nullptr, L"open", L"explorer.exe", nullptr, nullptr, SW_SHOWNORMAL);
+            CloseHandle(hStopEvt);
+            CloseHandle(hSupMutex);
+            return 1;
+        }
+
+        if (WaitForSingleObject(hStopEvt, 400) == WAIT_OBJECT_0) {
+            break;
+        }
+    }
+
+    CloseHandle(hStopEvt);
+    CloseHandle(hSupMutex);
+    return 0;
+}
 
 ShellHost* g_activeShell = nullptr;
 StandaloneDock* g_activeDock = nullptr;
@@ -58,6 +181,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     bool noStartup = false;
     bool enableLog = false;
     bool quitExisting = false;
+    bool supervisedChild = false;
+    bool noSupervise = false;
 
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -69,11 +194,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             else if (_wcsicmp(argv[i], L"--no-startup") == 0) noStartup = true;
             else if (_wcsicmp(argv[i], L"--log") == 0) enableLog = true;
             else if (_wcsicmp(argv[i], L"--quit") == 0) quitExisting = true;
+            else if (_wcsicmp(argv[i], L"--supervised-child") == 0) supervisedChild = true;
+            else if (_wcsicmp(argv[i], L"--no-supervise") == 0) noSupervise = true;
         }
         LocalFree(argv);
     }
 
     if (quitExisting) {
+        if (HANDLE hStop = OpenEventW(EVENT_MODIFY_STATE, FALSE, kStopSupervisorEvent)) {
+            SetEvent(hStop);
+            CloseHandle(hStop);
+        }
         HWND prev = nullptr;
         while (HWND ctrl = FindWindowExW(HWND_MESSAGE, prev, kCtrlClassName, nullptr)) {
             PostMessageW(ctrl, WM_CLOSE, 0, 0);
@@ -81,6 +212,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         }
         return 0;
     }
+
+    if (shellMode && !supervisedChild && !noSupervise) {
+        return RunSupervisor(noStartup, noDock, enableLog);
+    }
+
+    SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS);
+    SetUnhandledExceptionFilter(CrashFilter);
 
     HANDLE hMutex = CreateMutexW(nullptr, TRUE, kSingleInstanceMutex);
     if (!hMutex || GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -138,5 +276,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     WhShim_Shutdown();
     CoUninitialize();
     CloseHandle(hMutex);
+    // Avoid MinGW static libc++abi/libunwind teardown crash in scan_eh_tab on clean exit
+    TerminateProcess(GetCurrentProcess(), 0);
     return 0;
 }
