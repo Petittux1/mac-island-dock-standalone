@@ -1,15 +1,21 @@
 $ErrorActionPreference = 'Stop'
 
-$buildDir = Join-Path (Split-Path -Parent $PSScriptRoot) 'build'
-$exe = Join-Path $buildDir 'MacIslandDock.exe'
-$newExe = Join-Path $buildDir 'MacIslandDock_new.exe'
+$root = Split-Path -Parent $PSScriptRoot
+if ((Test-Path (Join-Path $root 'MacIslandDock.exe')) -or (Test-Path (Join-Path $root 'MacIslandDock_new.exe'))) {
+    $binDir = $root
+} else {
+    $binDir = Join-Path $root 'build'
+}
+
+$exe = Join-Path $binDir 'MacIslandDock.exe'
+$newExe = Join-Path $binDir 'MacIslandDock_new.exe'
 
 foreach ($pair in @(
     @{ Name = 'MacFinder'; Exe = 'MacFinder.exe'; NewExe = 'MacFinder_new.exe' },
     @{ Name = 'MacActivityMonitor'; Exe = 'MacActivityMonitor.exe'; NewExe = 'MacActivityMonitor_new.exe' }
 )) {
-    $dstPath = Join-Path $buildDir $pair.Exe
-    $srcPath = Join-Path $buildDir $pair.NewExe
+    $dstPath = Join-Path $binDir $pair.Exe
+    $srcPath = Join-Path $binDir $pair.NewExe
     if (Test-Path $srcPath) {
         if (Get-Process -Name $pair.Name -ErrorAction SilentlyContinue) {
             Write-Host "Stopping running $($pair.Name)..."

@@ -1,7 +1,21 @@
 import os
+import sys
 
-SRC = r"C:\ProgramData\Windhawk\ModsSource\mac-island-dock.wh.cpp"
+SRC = (
+    sys.argv[1]
+    if len(sys.argv) > 1 and sys.argv[1].strip()
+    else os.environ.get("MAC_ISLAND_SRC", r"C:\ProgramData\Windhawk\ModsSource\mac-island-dock.wh.cpp")
+)
 DST = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "build", "island_core_gen.cpp")
+
+if not os.path.isfile(SRC):
+    print(
+        f"ERROR: Upstream source file not found: {SRC}\n"
+        "Install caliberda's 'Mac Island & Dock' (v3.4.1) in Windhawk, or set MAC_ISLAND_SRC "
+        "(or pass the path as argv[1]) to mac-island-dock.wh.cpp.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 
 os.makedirs(os.path.dirname(DST), exist_ok=True)
 

@@ -2,14 +2,22 @@ param(
     [switch]$Clean,
     [ValidateSet('all', 'shell', 'finder', 'monitor')]
     [string]$Target = 'all',
-    [string]$OutputName = 'MacIslandDock.exe'
+    [string]$OutputName = 'MacIslandDock.exe',
+    [string]$ClangPath = '',
+    [string]$ModSource = ''
 )
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $srcDir = Join-Path $root 'src'
 $buildDir = Join-Path $root 'build'
-$clang = 'C:\Program Files\Windhawk\Compiler\bin\clang++.exe'
+$clang = if ($ClangPath) {
+    $ClangPath
+} elseif ($env:CLANG_PATH) {
+    $env:CLANG_PATH
+} else {
+    'C:\Program Files\Windhawk\Compiler\bin\clang++.exe'
+}
 $manifestPath = Join-Path $srcDir 'app.manifest'
 $embedPy = Join-Path $root 'tools\embed_manifest.py'
 
@@ -25,6 +33,7 @@ $commonFlags = @(
     '-D_WIN32_IE=0x0A00', '-DNTDDI_VERSION=0x0A000008',
     '-D__USE_MINGW_ANSI_STDIO=0', '-DWIN32_LEAN_AND_MEAN',
     '-Wno-pragma-pack', '-Wno-pragma-system-header-outside-header',
+    "-ffile-prefix-map=$root=.",
     "-I$srcDir"
 )
 
@@ -55,7 +64,16 @@ function Compile-CppUnits([string[]]$relPaths, [string]$objSubdir) {
 }
 
 if ($Target -eq 'all' -or $Target -eq 'shell') {
-    $modSrc = 'C:\ProgramData\Windhawk\ModsSource\mac-island-dock.wh.cpp'
+    $modSrc = if ($ModSource) {
+        $ModSource
+    } elseif ($env:MAC_ISLAND_SRC) {
+        $env:MAC_ISLAND_SRC
+    } else {
+        'C:\ProgramData\Windhawk\ModsSource\mac-island-dock.wh.cpp'
+    }
+    if (-not (Test-Path $modSrc)) {
+        throw "Upstream source not found at $modSrc. Install 'Mac Island & Dock' v3.4.1 in Windhawk or pass -ModSource / set MAC_ISLAND_SRC."
+    }
     $prepPy = Join-Path $root 'tools\prepare_island_core.py'
     $genCpp = Join-Path $buildDir 'island_core_gen.cpp'
     if ($Clean -or -not (Test-Path $genCpp) -or
@@ -63,7 +81,7 @@ if ($Target -eq 'all' -or $Target -eq 'shell') {
         ((Get-Item $prepPy).LastWriteTime -gt (Get-Item $genCpp).LastWriteTime)) {
         Write-Host "Generating island_core_gen.cpp from v3.4.1..."
         $env:PYTHONUTF8 = '1'
-        python $prepPy
+        python $prepPy $modSrc
         if ($LASTEXITCODE -ne 0) { throw "prepare_island_core.py failed" }
     }
 
