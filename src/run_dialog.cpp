@@ -40,6 +40,8 @@ constexpr KnownRunCmd kKnownCommands[] = {
     {L"gpedit.msc", L"\u672c\u5730\u7ec4\u7b56\u7565\u7f16\u8f91\u5668"},
     {L"taskschd.msc", L"\u4efb\u52a1\u8ba1\u5212\u7a0b\u5e8f"},
     {L"ms-settings:", L"Windows \u7cfb\u7edf\u8bbe\u7f6e"},
+    {L"finder", L"MacFinder \u6587\u4ef6\u7ba1\u7406\u5668"},
+    {L"monitor", L"MacActivityMonitor \u6d3b\u52a8\u76d1\u89c6\u5668"},
     {L"explorer", L"\u6587\u4ef6\u8d44\u6e90\u7ba1\u7406\u5668"},
     {L"notepad", L"\u8bb0\u4e8b\u672c"},
     {L"calc", L"\u8ba1\u7b97\u5668"},
@@ -370,6 +372,18 @@ void MacRunDialog::ExecuteLine(const std::wstring& rawLine, bool asAdmin) {
         file.find_first_of(L"\\/:") == std::wstring::npos) {
         args = args.empty() ? file : (file + L" " + args);
         file = L"control.exe";
+    } else if (_wcsicmp(file.c_str(), L"finder") == 0 || _wcsicmp(file.c_str(), L"monitor") == 0) {
+        WCHAR mod[MAX_PATH]{};
+        if (GetModuleFileNameW(nullptr, mod, ARRAYSIZE(mod)) > 0) {
+            if (WCHAR* slash = wcsrchr(mod, L'\\')) {
+                *(slash + 1) = L'\0';
+                std::wstring cand = std::wstring(mod) +
+                    (_wcsicmp(file.c_str(), L"finder") == 0 ? L"MacFinder.exe" : L"MacActivityMonitor.exe");
+                if (GetFileAttributesW(cand.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    file = cand;
+                }
+            }
+        }
     }
 
     Hide();

@@ -474,9 +474,34 @@ void DesktopIcons::Refresh() {
     InvalidateRect(m_list, nullptr, TRUE);
 }
 
+std::wstring ResolveSiblingExePath(PCWSTR exeName) {
+    WCHAR mod[MAX_PATH]{};
+    DWORD n = GetModuleFileNameW(nullptr, mod, ARRAYSIZE(mod));
+    if (n > 0 && n < ARRAYSIZE(mod)) {
+        if (WCHAR* slash = wcsrchr(mod, L'\\')) {
+            *(slash + 1) = L'\0';
+            std::wstring cand = std::wstring(mod) + exeName;
+            if (GetFileAttributesW(cand.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                return cand;
+            }
+        }
+    }
+    return L"";
+}
+
+void LaunchFinderOrExplorer(HWND owner, PCWSTR args) {
+    std::wstring finder = ResolveSiblingExePath(L"MacFinder.exe");
+    ShellExecuteW(owner, L"open", finder.empty() ? L"explorer.exe" : finder.c_str(),
+                  args, nullptr, SW_SHOWNORMAL);
+}
+
 void DesktopIcons::OpenItem(const DesktopItem& item) {
     if (item.isRecycleBin) {
-        ShellExecuteW(m_parent, L"open", L"explorer.exe", L"shell:RecycleBinFolder", nullptr, SW_SHOWNORMAL);
+        LaunchFinderOrExplorer(m_parent, L"shell:RecycleBinFolder");
+        return;
+    }
+    if (item.isFolder) {
+        LaunchFinderOrExplorer(m_parent, item.fullPath.c_str());
         return;
     }
     SHELLEXECUTEINFOW sei{sizeof(sei)};
@@ -515,7 +540,7 @@ void DesktopIcons::OpenItemLocation(const DesktopItem& item) {
         }
     }
     std::wstring args = L"/select,\"" + target + L"\"";
-    ShellExecuteW(m_parent, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+    LaunchFinderOrExplorer(m_parent, args.c_str());
 }
 
 void DesktopIcons::OpenItemProperties(const DesktopItem& item) {
@@ -720,7 +745,7 @@ void DesktopIcons::ShowRecycleBinMenu(POINT screenPt) {
     int cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, screenPt.x, screenPt.y, m_parent, nullptr);
     DestroyMenu(menu);
     if (cmd == 1) {
-        ShellExecuteW(m_parent, L"open", L"explorer.exe", L"shell:RecycleBinFolder", nullptr, SW_SHOWNORMAL);
+        LaunchFinderOrExplorer(m_parent, L"shell:RecycleBinFolder");
     } else if (cmd == 2) {
         SHEmptyRecycleBinW(m_parent, nullptr, 0);
         Refresh();
@@ -914,7 +939,7 @@ void DesktopIcons::ShowBackgroundMenu(POINT screenPt) {
             break;
         case kCmdOpenDesktopFolder:
             if (!m_userDesktop.empty()) {
-                ShellExecuteW(m_parent, L"open", L"explorer.exe", m_userDesktop.c_str(), nullptr, SW_SHOWNORMAL);
+                LaunchFinderOrExplorer(m_parent, m_userDesktop.c_str());
             }
             break;
         case kCmdDisplaySettings:

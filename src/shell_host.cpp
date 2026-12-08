@@ -37,6 +37,23 @@ constexpr UINT WM_APP_OPEN_SNIP = WM_APP + 219;
 constexpr UINT WM_APP_CYCLE_LANG = WM_APP + 220;
 constexpr UINT WM_APP_VOLUME_KEY = WM_APP + 221;
 constexpr UINT WM_APP_SYNC_WALLPAPER = WM_APP + 222;
+constexpr UINT WM_APP_OPEN_MONITOR = WM_APP + 223;
+
+void LaunchSiblingOrFallback(PCWSTR siblingExe, PCWSTR args, PCWSTR fallbackExe, PCWSTR fallbackArgs) {
+    WCHAR mod[MAX_PATH]{};
+    DWORD n = GetModuleFileNameW(nullptr, mod, ARRAYSIZE(mod));
+    if (n > 0 && n < ARRAYSIZE(mod)) {
+        if (WCHAR* slash = wcsrchr(mod, L'\\')) {
+            *(slash + 1) = L'\0';
+            std::wstring cand = std::wstring(mod) + siblingExe;
+            if (GetFileAttributesW(cand.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                ShellExecuteW(nullptr, L"open", cand.c_str(), args, nullptr, SW_SHOWNORMAL);
+                return;
+            }
+        }
+    }
+    ShellExecuteW(nullptr, L"open", fallbackExe, fallbackArgs, nullptr, SW_SHOWNORMAL);
+}
 
 void SendDummyKey() {
     INPUT inputs[2]{};
@@ -931,6 +948,15 @@ LRESULT CALLBACK ShellHost::LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARA
                 return 1;
             }
 
+            // Ctrl+Shift+Esc -> Activity Monitor
+            if (kb->vkCode == VK_ESCAPE && ctrlHeld && shiftHeld && !altHeld && !winHeld) {
+                if (down) {
+                    SendDummyKey();
+                    PostMessageW(tray, WM_APP_OPEN_MONITOR, 0, 0);
+                }
+                return 1;
+            }
+
             // Alt+Tab live preview switcher
             if (kb->vkCode == VK_TAB && altHeld && !ctrlHeld) {
                 if (down) {
@@ -1055,7 +1081,10 @@ LRESULT CALLBACK ShellHost::TrayWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPAR
             self->OpenRunDialog();
             return 0;
         case WM_APP_OPEN_EXPLORER:
-            ShellExecuteW(nullptr, L"open", L"explorer.exe", nullptr, nullptr, SW_SHOWNORMAL);
+            LaunchSiblingOrFallback(L"MacFinder.exe", nullptr, L"explorer.exe", nullptr);
+            return 0;
+        case WM_APP_OPEN_MONITOR:
+            LaunchSiblingOrFallback(L"MacActivityMonitor.exe", nullptr, L"Taskmgr.exe", nullptr);
             return 0;
         case WM_APP_OPEN_SETTINGS:
             ShellExecuteW(nullptr, L"open", L"ms-settings:", nullptr, nullptr, SW_SHOWNORMAL);

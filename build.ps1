@@ -1,5 +1,7 @@
 param(
     [switch]$Clean,
+    [ValidateSet('all', 'shell', 'finder', 'monitor')]
+    [string]$Target = 'all',
     [string]$OutputName = 'MacIslandDock.exe'
 )
 
@@ -8,23 +10,11 @@ $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $srcDir = Join-Path $root 'src'
 $buildDir = Join-Path $root 'build'
 $clang = 'C:\Program Files\Windhawk\Compiler\bin\clang++.exe'
-$compilerBin = 'C:\Program Files\Windhawk\Compiler\x86_64-w64-mingw32\bin'
+$manifestPath = Join-Path $srcDir 'app.manifest'
+$embedPy = Join-Path $root 'tools\embed_manifest.py'
 
 if (-not (Test-Path $buildDir)) {
     New-Item -ItemType Directory -Path $buildDir -Force | Out-Null
-}
-
-# 1. Regenerate island_core_gen.cpp if missing or older than source mod
-$modSrc = 'C:\ProgramData\Windhawk\ModsSource\mac-island-dock.wh.cpp'
-$prepPy = Join-Path $root 'tools\prepare_island_core.py'
-$genCpp = Join-Path $buildDir 'island_core_gen.cpp'
-if ($Clean -or -not (Test-Path $genCpp) -or
-    ((Get-Item $modSrc).LastWriteTime -gt (Get-Item $genCpp).LastWriteTime) -or
-    ((Get-Item $prepPy).LastWriteTime -gt (Get-Item $genCpp).LastWriteTime)) {
-    Write-Host "Generating island_core_gen.cpp from v3.4.1..."
-    $env:PYTHONUTF8 = '1'
-    python $prepPy
-    if ($LASTEXITCODE -ne 0) { throw "prepare_island_core.py failed" }
 }
 
 $commonFlags = @(
@@ -38,61 +28,122 @@ $commonFlags = @(
     "-I$srcDir"
 )
 
-# 2. Compile island_core.o incrementally
-$coreObj = Join-Path $buildDir 'island_core.o'
-$shimHdr = Join-Path $srcDir 'windhawk_api.h'
-$utilsHdr = Join-Path $srcDir 'windhawk_utils.h'
-$needCore = $Clean -or -not (Test-Path $coreObj)
-if (-not $needCore) {
-    $objTime = (Get-Item $coreObj).LastWriteTime
-    if (((Get-Item $genCpp).LastWriteTime -gt $objTime) -or
-        ((Get-Item $shimHdr).LastWriteTime -gt $objTime) -or
-        ((Get-Item $utilsHdr).LastWriteTime -gt $objTime)) {
-        $needCore = $true
+function Embed-AppManifest([string]$exePath) {
+    if (Test-Path $manifestPath) {
+        $env:PYTHONUTF8 = '1'
+        python $embedPy $exePath $manifestPath
+        if ($LASTEXITCODE -ne 0) { throw "Manifest embedding failed for $exePath" }
     }
 }
-if ($needCore) {
-    Write-Host "Compiling island_core.o (C++23, ~30s)..."
-    & $clang @commonFlags -DWH_MOD -include $shimHdr -c $genCpp -o $coreObj
-    if ($LASTEXITCODE -ne 0) { throw "island_core.o compilation failed" }
-} else {
-    Write-Host "island_core.o is up-to-date, skipping."
+
+function Compile-CppUnits([string[]]$relPaths, [string]$objSubdir) {
+    $outSub = Join-Path $buildDir $objSubdir
+    if (-not (Test-Path $outSub)) {
+        New-Item -ItemType Directory -Path $outSub -Force | Out-Null
+    }
+    $objs = @()
+    foreach ($rel in $relPaths) {
+        $cpp = Join-Path $srcDir $rel
+        $base = [System.IO.Path]::GetFileNameWithoutExtension($rel)
+        $obj = Join-Path $outSub "$base.o"
+        Write-Host "Compiling $rel..."
+        & $clang @commonFlags -c $cpp -o $obj
+        if ($LASTEXITCODE -ne 0) { throw "$rel compilation failed" }
+        $objs += $obj
+    }
+    return $objs
 }
 
-# 3. Compile standalone C++ units
-$units = @('windhawk_shim', 'standalone_dock', 'alt_tab', 'desktop_icons', 'run_dialog', 'shell_host', 'main')
-$objs = @($coreObj)
-foreach ($u in $units) {
-    $cpp = Join-Path $srcDir "$u.cpp"
-    $obj = Join-Path $buildDir "$u.o"
-    Write-Host "Compiling $u.cpp..."
-    & $clang @commonFlags -c $cpp -o $obj
-    if ($LASTEXITCODE -ne 0) { throw "$u.cpp compilation failed" }
-    $objs += $obj
+if ($Target -eq 'all' -or $Target -eq 'shell') {
+    $modSrc = 'C:\ProgramData\Windhawk\ModsSource\mac-island-dock.wh.cpp'
+    $prepPy = Join-Path $root 'tools\prepare_island_core.py'
+    $genCpp = Join-Path $buildDir 'island_core_gen.cpp'
+    if ($Clean -or -not (Test-Path $genCpp) -or
+        ((Get-Item $modSrc).LastWriteTime -gt (Get-Item $genCpp).LastWriteTime) -or
+        ((Get-Item $prepPy).LastWriteTime -gt (Get-Item $genCpp).LastWriteTime)) {
+        Write-Host "Generating island_core_gen.cpp from v3.4.1..."
+        $env:PYTHONUTF8 = '1'
+        python $prepPy
+        if ($LASTEXITCODE -ne 0) { throw "prepare_island_core.py failed" }
+    }
+
+    $coreObj = Join-Path $buildDir 'island_core.o'
+    $shimHdr = Join-Path $srcDir 'windhawk_api.h'
+    $utilsHdr = Join-Path $srcDir 'windhawk_utils.h'
+    $needCore = $Clean -or -not (Test-Path $coreObj)
+    if (-not $needCore) {
+        $objTime = (Get-Item $coreObj).LastWriteTime
+        if (((Get-Item $genCpp).LastWriteTime -gt $objTime) -or
+            ((Get-Item $shimHdr).LastWriteTime -gt $objTime) -or
+            ((Get-Item $utilsHdr).LastWriteTime -gt $objTime)) {
+            $needCore = $true
+        }
+    }
+    if ($needCore) {
+        Write-Host "Compiling island_core.o (C++23, ~30s)..."
+        & $clang @commonFlags -DWH_MOD -include $shimHdr -c $genCpp -o $coreObj
+        if ($LASTEXITCODE -ne 0) { throw "island_core.o compilation failed" }
+    } else {
+        Write-Host "island_core.o is up-to-date, skipping."
+    }
+
+    $shellObjs = @($coreObj) + (Compile-CppUnits @(
+        'windhawk_shim.cpp', 'standalone_dock.cpp', 'alt_tab.cpp',
+        'desktop_icons.cpp', 'run_dialog.cpp', 'shell_host.cpp', 'main.cpp'
+    ) 'shell_objs')
+
+    $shellExe = Join-Path $buildDir $OutputName
+    $shellLibs = @(
+        '-mwindows', '-municode',
+        '-lole32', '-loleaut32', '-lruntimeobject', '-lshell32', '-ldwmapi',
+        '-lcomctl32', '-lgdi32', '-lmsimg32', '-ld2d1', '-ldwrite',
+        '-ld3d11', '-ldxgi', '-ldcomp', '-lwindowscodecs', '-lpropsys', '-lpsapi',
+        '-lwlanapi', '-luuid', '-lversion', '-lbthprops', '-ldxva2', '-lshlwapi',
+        '-lwinhttp', '-lwinmm', '-liphlpapi', '-lshcore', '-lcomdlg32', '-limm32',
+        '-lsetupapi', '-lcfgmgr32', '-luserenv', '-lbcrypt', '-luxtheme', '-luser32', '-ladvapi32'
+    )
+    Write-Host "Linking $shellExe..."
+    & $clang -target x86_64-w64-mingw32 -static-libstdc++ -static-libgcc @shellObjs -o $shellExe @shellLibs
+    if ($LASTEXITCODE -ne 0) { throw "Shell linking failed" }
+    Embed-AppManifest $shellExe
+    Write-Host "BUILD SUCCESS: $shellExe"
 }
 
-# 4. Link executable
-$exePath = Join-Path $buildDir $OutputName
-$libs = @(
-    '-mwindows', '-municode',
-    '-lole32', '-loleaut32', '-lruntimeobject', '-lshell32', '-ldwmapi',
-    '-lcomctl32', '-lgdi32', '-lmsimg32', '-ld2d1', '-ldwrite',
-    '-ld3d11', '-ldxgi', '-ldcomp', '-lwindowscodecs', '-lpropsys', '-lpsapi',
-    '-lwlanapi', '-luuid', '-lversion', '-lbthprops', '-ldxva2', '-lshlwapi',
-    '-lwinhttp', '-lwinmm', '-liphlpapi', '-lshcore', '-lcomdlg32', '-limm32',
-    '-lsetupapi', '-lcfgmgr32', '-luserenv', '-lbcrypt', '-luxtheme', '-luser32', '-ladvapi32'
-)
-Write-Host "Linking $exePath..."
-& $clang -target x86_64-w64-mingw32 -static-libstdc++ -static-libgcc @objs -o $exePath @libs
-if ($LASTEXITCODE -ne 0) { throw "Linking failed" }
+if ($Target -eq 'all' -or $Target -eq 'finder') {
+    $finderObjs = Compile-CppUnits @(
+        'finder\finder_shell.cpp', 'finder\finder_window.cpp', 'finder\main_finder.cpp'
+    ) 'finder_objs'
 
-# 5. Embed ComCtl32 v6 + PerMonitorV2 application manifest
-$manifestPath = Join-Path $srcDir 'app.manifest'
-$embedPy = Join-Path $root 'tools\embed_manifest.py'
-if (Test-Path $manifestPath) {
-    $env:PYTHONUTF8 = '1'
-    python $embedPy $exePath $manifestPath
-    if ($LASTEXITCODE -ne 0) { throw "Manifest embedding failed" }
+    $finderExe = Join-Path $buildDir 'MacFinder.exe'
+    $finderLibs = @(
+        '-mwindows', '-municode',
+        '-lole32', '-loleaut32', '-lshell32', '-lshlwapi', '-ldwmapi',
+        '-lcomctl32', '-lgdi32', '-ld2d1', '-ldwrite', '-lpropsys',
+        '-luuid', '-luxtheme', '-luser32', '-ladvapi32', '-lshcore'
+    )
+    Write-Host "Linking $finderExe..."
+    & $clang -target x86_64-w64-mingw32 -static-libstdc++ -static-libgcc @finderObjs -o $finderExe @finderLibs
+    if ($LASTEXITCODE -ne 0) { throw "MacFinder linking failed" }
+    Embed-AppManifest $finderExe
+    Write-Host "BUILD SUCCESS: $finderExe"
 }
 
-Write-Host "BUILD SUCCESS: $exePath"
+if ($Target -eq 'all' -or $Target -eq 'monitor') {
+    $monObjs = Compile-CppUnits @(
+        'monitor\perf_sampler.cpp', 'monitor\monitor_window.cpp', 'monitor\main_monitor.cpp'
+    ) 'monitor_objs'
+
+    $monExe = Join-Path $buildDir 'MacActivityMonitor.exe'
+    $monLibs = @(
+        '-mwindows', '-municode',
+        '-lole32', '-loleaut32', '-lshell32', '-ldwmapi',
+        '-lcomctl32', '-lgdi32', '-ld2d1', '-ldwrite', '-ldxgi',
+        '-lpdh', '-liphlpapi', '-lws2_32', '-lpsapi',
+        '-luuid', '-luxtheme', '-luser32', '-ladvapi32', '-lshcore'
+    )
+    Write-Host "Linking $monExe..."
+    & $clang -target x86_64-w64-mingw32 -static-libstdc++ -static-libgcc @monObjs -o $monExe @monLibs
+    if ($LASTEXITCODE -ne 0) { throw "MacActivityMonitor linking failed" }
+    Embed-AppManifest $monExe
+    Write-Host "BUILD SUCCESS: $monExe"
+}
