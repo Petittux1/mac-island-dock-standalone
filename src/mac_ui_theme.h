@@ -388,6 +388,18 @@ inline bool HandleDarkHeaderCustomDraw(HWND listView, NMHDR* nmh, LRESULT* out) 
 
     auto* cd = reinterpret_cast<NMCUSTOMDRAW*>(nmh);
     if (cd->dwDrawStage == CDDS_PREPAINT) {
+        RECT hrc{};
+        GetClientRect(hdr, &hrc);
+        HBRUSH bg = CreateSolidBrush(kTitlebarColorRef);
+        FillRect(cd->hdc, &hrc, bg);
+        DeleteObject(bg);
+        HPEN bp = CreatePen(PS_SOLID, 1, RGB(45, 49, 60));
+        HGDIOBJ op = SelectObject(cd->hdc, bp);
+        MoveToEx(cd->hdc, hrc.left, hrc.bottom - 1, nullptr);
+        LineTo(cd->hdc, hrc.right, hrc.bottom - 1);
+        SelectObject(cd->hdc, op);
+        DeleteObject(bp);
+
         *out = CDRF_NOTIFYITEMDRAW;
         return true;
     }
@@ -435,6 +447,21 @@ inline bool HandleDarkHeaderCustomDraw(HWND listView, NMHDR* nmh, LRESULT* out) 
     return false;
 }
 
+inline LRESULT CALLBACK DarkListViewHeaderSubclassProc(
+    HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam,
+    UINT_PTR uIdSubclass, DWORD_PTR) {
+    if (uMsg == WM_NOTIFY) {
+        auto* nmh = reinterpret_cast<NMHDR*>(lParam);
+        LRESULT res = 0;
+        if (HandleDarkHeaderCustomDraw(hWnd, nmh, &res)) {
+            return res;
+        }
+    } else if (uMsg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hWnd, DarkListViewHeaderSubclassProc, uIdSubclass);
+    }
+    return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+}
+
 inline void StyleDarkListView(HWND lv) {
     if (!lv) return;
     if (HMODULE ux = GetModuleHandleW(L"uxtheme.dll")) {
@@ -451,6 +478,7 @@ inline void StyleDarkListView(HWND lv) {
     if (HWND hdr = ListView_GetHeader(lv)) {
         SetWindowTheme(hdr, L"DarkMode_ItemsView", nullptr);
     }
+    SetWindowSubclass(lv, DarkListViewHeaderSubclassProc, 0x4D414348, 0);
 }
 
 inline std::wstring FormatBytesZh(uint64_t bytes) {
