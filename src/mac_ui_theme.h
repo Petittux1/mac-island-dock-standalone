@@ -6,8 +6,10 @@
 #include <dwrite.h>
 #include <dwmapi.h>
 #include <uxtheme.h>
+#include <wrl/client.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cwchar>
@@ -15,17 +17,17 @@
 
 namespace macui {
 
-// Core dark graphite design tokens (strictly no purple-everywhere AI gradients)
-inline constexpr COLORREF kCanvasColorRef = RGB(22, 23, 27);
-inline constexpr COLORREF kSidebarColorRef = RGB(28, 29, 34);
-inline constexpr COLORREF kTitlebarColorRef = RGB(30, 31, 37);
-inline constexpr COLORREF kSurfaceColorRef = RGB(38, 40, 48);
-inline constexpr COLORREF kBorderColorRef = RGB(52, 55, 64);
+// Core dark graphite & liquid glass palette tokens
+inline constexpr COLORREF kCanvasColorRef = RGB(20, 21, 26);
+inline constexpr COLORREF kSidebarColorRef = RGB(24, 26, 32);
+inline constexpr COLORREF kTitlebarColorRef = RGB(26, 28, 35);
+inline constexpr COLORREF kSurfaceColorRef = RGB(36, 39, 48);
+inline constexpr COLORREF kBorderColorRef = RGB(64, 68, 80);
 inline constexpr COLORREF kTextPrimaryRef = RGB(245, 246, 248);
-inline constexpr COLORREF kTextSecondaryRef = RGB(161, 166, 179);
-inline constexpr COLORREF kTextMutedRef = RGB(109, 114, 128);
+inline constexpr COLORREF kTextSecondaryRef = RGB(165, 170, 184);
+inline constexpr COLORREF kTextMutedRef = RGB(112, 118, 132);
 inline constexpr COLORREF kAccentRef = RGB(10, 132, 255);
-inline constexpr COLORREF kSelectionBgRef = RGB(31, 61, 102);
+inline constexpr COLORREF kSelectionBgRef = RGB(28, 66, 114);
 
 inline D2D1_COLOR_F D2DColor(uint32_t rgb, float alpha = 1.0f) {
     return D2D1::ColorF(
@@ -35,18 +37,21 @@ inline D2D1_COLOR_F D2DColor(uint32_t rgb, float alpha = 1.0f) {
         alpha);
 }
 
-inline D2D1_COLOR_F kCanvasD2D() { return D2DColor(0x16171B, 1.0f); }
-inline D2D1_COLOR_F kSidebarD2D() { return D2DColor(0x1C1D22, 1.0f); }
-inline D2D1_COLOR_F kTitlebarD2D() { return D2DColor(0x1E1F25, 1.0f); }
-inline D2D1_COLOR_F kSurfaceD2D() { return D2DColor(0x262830, 1.0f); }
-inline D2D1_COLOR_F kSurfaceHoverD2D() { return D2DColor(0x2E313B, 1.0f); }
-inline D2D1_COLOR_F kBorderHairlineD2D() { return D2DColor(0xFFFFFF, 0.08f); }
-inline D2D1_COLOR_F kHoverOverlayD2D() { return D2DColor(0xFFFFFF, 0.07f); }
-inline D2D1_COLOR_F kSelectionFillD2D() { return D2DColor(0x0A84FF, 0.24f); }
+inline D2D1_COLOR_F kCanvasD2D() { return D2DColor(0x14151A, 1.0f); }
+inline D2D1_COLOR_F kGlassTitleTintD2D() { return D2DColor(0x14161D, 0.56f); }
+inline D2D1_COLOR_F kGlassSidebarTintD2D() { return D2DColor(0x161820, 0.48f); }
+inline D2D1_COLOR_F kSidebarD2D() { return D2DColor(0x181A20, 1.0f); }
+inline D2D1_COLOR_F kTitlebarD2D() { return D2DColor(0x1A1C23, 1.0f); }
+inline D2D1_COLOR_F kSurfaceD2D() { return D2DColor(0x262933, 0.72f); }
+inline D2D1_COLOR_F kSurfaceSolidD2D() { return D2DColor(0x242730, 1.0f); }
+inline D2D1_COLOR_F kSurfaceHoverD2D() { return D2DColor(0xFFFFFF, 0.11f); }
+inline D2D1_COLOR_F kBorderHairlineD2D() { return D2DColor(0xFFFFFF, 0.09f); }
+inline D2D1_COLOR_F kHoverOverlayD2D() { return D2DColor(0xFFFFFF, 0.08f); }
+inline D2D1_COLOR_F kSelectionFillD2D() { return D2DColor(0x0A84FF, 0.25f); }
 inline D2D1_COLOR_F kAccentD2D() { return D2DColor(0x0A84FF, 1.0f); }
 inline D2D1_COLOR_F kTextPrimaryD2D() { return D2DColor(0xF5F6F8, 1.0f); }
-inline D2D1_COLOR_F kTextSecondaryD2D() { return D2DColor(0xA1A6B3, 1.0f); }
-inline D2D1_COLOR_F kTextMutedD2D() { return D2DColor(0x6D7280, 1.0f); }
+inline D2D1_COLOR_F kTextSecondaryD2D() { return D2DColor(0xA5AAB8, 1.0f); }
+inline D2D1_COLOR_F kTextMutedD2D() { return D2DColor(0x707684, 1.0f); }
 
 // Semantic hardware / action colors
 inline D2D1_COLOR_F kCpuBlueD2D() { return D2DColor(0x0A84FF, 1.0f); }
@@ -67,7 +72,7 @@ inline constexpr float kSpace24 = 24.0f;
 
 // Traffic light layout constants (in DIP)
 inline constexpr float kTrafficLeftMargin = 16.0f;
-inline constexpr float kTrafficRadius = 6.0f;
+inline constexpr float kTrafficRadius = 6.2f;
 inline constexpr float kTrafficSpacing = 20.0f;
 
 // Fonts
@@ -78,7 +83,6 @@ inline constexpr PCWSTR kFontIcon = L"Segoe Fluent Icons";
 inline void EnableMacDarkModeForApp() {
     HMODULE ux = LoadLibraryW(L"uxtheme.dll");
     if (!ux) return;
-    // Ordinal 135: SetPreferredAppMode(AllowDark = 2) on Win10 1903+ / Win11
     using SetPreferredAppMode_t = int(WINAPI*)(int);
     using FlushMenuThemes_t = void(WINAPI*)();
     if (auto fn = reinterpret_cast<SetPreferredAppMode_t>(
@@ -91,7 +95,7 @@ inline void EnableMacDarkModeForApp() {
     }
 }
 
-inline void ApplyMacDarkWindowFrame(HWND hwnd) {
+inline void ApplyMacLiquidGlassBackdrop(HWND hwnd, const MARGINS& glassMargins) {
     if (!hwnd) return;
     if (HMODULE ux = GetModuleHandleW(L"uxtheme.dll")) {
         using AllowDarkModeForWindow_t = BOOL(WINAPI*)(HWND, BOOL);
@@ -106,6 +110,14 @@ inline void ApplyMacDarkWindowFrame(HWND hwnd) {
     DwmSetWindowAttribute(hwnd, static_cast<DWMWINDOWATTRIBUTE>(33), &corner, sizeof(corner));
     COLORREF border = kBorderColorRef;
     DwmSetWindowAttribute(hwnd, static_cast<DWMWINDOWATTRIBUTE>(34), &border, sizeof(border));
+    DWORD backdrop = 3;  // DWMSBT_TRANSIENTWINDOW (Win11 Acrylic blur)
+    DwmSetWindowAttribute(hwnd, static_cast<DWMWINDOWATTRIBUTE>(38), &backdrop, sizeof(backdrop));
+    DwmExtendFrameIntoClientArea(hwnd, &glassMargins);
+}
+
+inline void ApplyMacDarkWindowFrame(HWND hwnd) {
+    MARGINS m{0, 0, 1, 0};
+    ApplyMacLiquidGlassBackdrop(hwnd, m);
 }
 
 inline float GetWindowDpiScale(HWND hwnd) {
@@ -122,7 +134,6 @@ inline float PxToDip(int px, float scale) {
     return scale > 0.0f ? (static_cast<float>(px) / scale) : static_cast<float>(px);
 }
 
-// Handles borderless frame sizing while preserving Win11 resize & maximize behavior.
 inline bool HandleBorderlessNcCalcSize(HWND hwnd, WPARAM wParam, LPARAM lParam, LRESULT* out) {
     if (!wParam || !lParam) {
         *out = 0;
@@ -140,8 +151,136 @@ inline bool HandleBorderlessNcCalcSize(HWND hwnd, WPARAM wParam, LPARAM lParam, 
     return true;
 }
 
+// 32-bit premultiplied BGRA surface enabling true DWM Acrylic alpha blending.
+class MacGlassSurface {
+public:
+    ~MacGlassSurface() { Release(); }
+
+    void Release() {
+        m_rt.Reset();
+        if (m_dc) {
+            if (m_oldBmp) SelectObject(m_dc, m_oldBmp);
+            DeleteDC(m_dc);
+            m_dc = nullptr;
+        }
+        if (m_bmp) {
+            DeleteObject(m_bmp);
+            m_bmp = nullptr;
+        }
+        m_oldBmp = nullptr;
+        m_w = 0;
+        m_h = 0;
+    }
+
+    ID2D1DCRenderTarget* Begin(ID2D1Factory* factory, int pxW, int pxH, float dpiScale) {
+        if (!factory || pxW <= 0 || pxH <= 0) return nullptr;
+        if (pxW != m_w || pxH != m_h || !m_dc || !m_bmp) {
+            Release();
+            HDC screen = GetDC(nullptr);
+            m_dc = CreateCompatibleDC(screen);
+            ReleaseDC(nullptr, screen);
+            if (!m_dc) return nullptr;
+
+            BITMAPINFO bmi{};
+            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bmi.bmiHeader.biWidth = pxW;
+            bmi.bmiHeader.biHeight = -pxH;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            void* bits = nullptr;
+            m_bmp = CreateDIBSection(m_dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+            if (!m_bmp) {
+                Release();
+                return nullptr;
+            }
+            m_oldBmp = static_cast<HBITMAP>(SelectObject(m_dc, m_bmp));
+            m_w = pxW;
+            m_h = pxH;
+        }
+
+        if (!m_rt) {
+            D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+                D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+                96.0f * dpiScale, 96.0f * dpiScale);
+            if (FAILED(factory->CreateDCRenderTarget(&props, &m_rt)) || !m_rt) {
+                return nullptr;
+            }
+        } else {
+            m_rt->SetDpi(96.0f * dpiScale, 96.0f * dpiScale);
+        }
+
+        RECT bindRc{0, 0, pxW, pxH};
+        if (FAILED(m_rt->BindDC(m_dc, &bindRc))) {
+            m_rt.Reset();
+            return nullptr;
+        }
+
+        m_rt->BeginDraw();
+        m_rt->Clear(D2D1::ColorF(0, 0, 0, 0));
+        return m_rt.Get();
+    }
+
+    bool EndAndBlit(HDC dstDc) {
+        if (!m_rt || !m_dc || !dstDc) return false;
+        HRESULT hr = m_rt->EndDraw();
+        if (hr == D2DERR_RECREATE_TARGET) {
+            m_rt.Reset();
+            return false;
+        }
+        BitBlt(dstDc, 0, 0, m_w, m_h, m_dc, 0, 0, SRCCOPY);
+        return true;
+    }
+
+private:
+    Microsoft::WRL::ComPtr<ID2D1DCRenderTarget> m_rt;
+    HDC m_dc = nullptr;
+    HBITMAP m_bmp = nullptr;
+    HBITMAP m_oldBmp = nullptr;
+    int m_w = 0;
+    int m_h = 0;
+};
+
+inline void DrawLiquidGlassPill(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* solid,
+                                const D2D1_RECT_F& rect, float radius,
+                                bool active, bool hovered, uint32_t accentRgb = 0x0A84FF) {
+    if (!rt || !solid) return;
+    D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(rect, radius, radius);
+
+    if (active) {
+        solid->SetColor(D2DColor(accentRgb, 0.24f));
+        rt->FillRoundedRectangle(rr, solid);
+    } else if (hovered) {
+        solid->SetColor(D2DColor(0xFFFFFF, 0.11f));
+        rt->FillRoundedRectangle(rr, solid);
+    } else {
+        solid->SetColor(D2DColor(0xFFFFFF, 0.055f));
+        rt->FillRoundedRectangle(rr, solid);
+    }
+
+    // Top specular glass gradient rim
+    D2D1_GRADIENT_STOP stops[3] = {
+        {0.0f, D2DColor(0xFFFFFF, active ? 0.34f : (hovered ? 0.26f : 0.18f))},
+        {0.45f, D2DColor(0xFFFFFF, 0.06f)},
+        {1.0f, D2DColor(0xFFFFFF, 0.03f)},
+    };
+    ID2D1GradientStopCollection* sc = nullptr;
+    if (SUCCEEDED(rt->CreateGradientStopCollection(stops, 3, &sc)) && sc) {
+        ID2D1LinearGradientBrush* rim = nullptr;
+        if (SUCCEEDED(rt->CreateLinearGradientBrush(
+                D2D1::LinearGradientBrushProperties(
+                    D2D1::Point2F(rect.left, rect.top), D2D1::Point2F(rect.left, rect.bottom)),
+                sc, &rim)) && rim) {
+            rt->DrawRoundedRectangle(rr, rim, 1.0f);
+            rim->Release();
+        }
+        sc->Release();
+    }
+}
+
 inline int HitTestTrafficLights(float dipX, float dipY, float centerY) {
-    const float r = 8.0f;
+    const float r = 8.5f;
     for (int i = 0; i < 3; i++) {
         float cx = kTrafficLeftMargin + kTrafficRadius + i * kTrafficSpacing;
         float dx = dipX - cx;
@@ -154,45 +293,124 @@ inline int HitTestTrafficLights(float dipX, float dipY, float centerY) {
 }
 
 inline bool IsOverTrafficLightsGroup(float dipX, float dipY, float centerY) {
-    float left = kTrafficLeftMargin - 4.0f;
-    float right = kTrafficLeftMargin + kTrafficRadius * 2.0f + kTrafficSpacing * 2.0f + 4.0f;
-    return dipX >= left && dipX <= right && dipY >= (centerY - 10.0f) && dipY <= (centerY + 10.0f);
+    float left = kTrafficLeftMargin - 6.0f;
+    float right = kTrafficLeftMargin + kTrafficRadius * 2.0f + kTrafficSpacing * 2.0f + 6.0f;
+    return dipX >= left && dipX <= right && dipY >= (centerY - 11.0f) && dipY <= (centerY + 11.0f);
 }
 
-inline void DrawTrafficLights(ID2D1RenderTarget* rt, IDWriteTextFormat* glyphFmt,
-                              float centerY, bool windowActive, bool groupHovered,
+// Liquid-glass animated vector traffic lights with specular crescent and centered rounded glyphs.
+inline void DrawTrafficLights(ID2D1Factory* factory, ID2D1RenderTarget* rt,
+                              float centerY, bool windowActive, float hoverAnim,
                               int hoveredBtn) {
-    if (!rt) return;
-    static const uint32_t kActiveColors[3] = {0xFF5F57, 0xFEBC2E, 0x28C840};
-    static const PCWSTR kGlyphs[3] = {L"\u00D7", L"\u2212", L"+"};
+    if (!factory || !rt) return;
 
-    ID2D1SolidColorBrush* brush = nullptr;
-    if (FAILED(rt->CreateSolidColorBrush(D2DColor(0x3A3D45), &brush)) || !brush) {
-        return;
-    }
-    ID2D1SolidColorBrush* glyphBrush = nullptr;
-    rt->CreateSolidColorBrush(D2DColor(0x2B0906, 0.85f), &glyphBrush);
+    static const uint32_t kTopColors[3] = {0xFF7B74, 0xFFD052, 0x46E05C};
+    static const uint32_t kBotColors[3] = {0xE03E36, 0xDE9610, 0x18A12F};
+    static const uint32_t kGlowColors[3] = {0xFF5F57, 0xFEBC2E, 0x28C840};
+    static const uint32_t kGlyphColors[3] = {0x5A0D0A, 0x613B00, 0x064011};
+
+    ID2D1SolidColorBrush* solid = nullptr;
+    if (FAILED(rt->CreateSolidColorBrush(D2DColor(0xFFFFFF), &solid)) || !solid) return;
+
+    ID2D1StrokeStyle* roundStroke = nullptr;
+    factory->CreateStrokeStyle(
+        D2D1::StrokeStyleProperties(
+            D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+            D2D1_LINE_JOIN_ROUND),
+        nullptr, 0, &roundStroke);
+
+    const bool colored = windowActive || hoverAnim > 0.05f;
+    const float clampedAnim = std::clamp(hoverAnim, 0.0f, 1.0f);
 
     for (int i = 0; i < 3; i++) {
-        float cx = kTrafficLeftMargin + kTrafficRadius + i * kTrafficSpacing;
-        uint32_t hex = (windowActive || groupHovered) ? kActiveColors[i] : 0x3A3D45;
-        brush->SetColor(D2DColor(hex, 1.0f));
-        D2D1_ELLIPSE el = D2D1::Ellipse(D2D1::Point2F(cx, centerY), kTrafficRadius, kTrafficRadius);
-        rt->FillEllipse(el, brush);
+        const float cx = kTrafficLeftMargin + kTrafficRadius + i * kTrafficSpacing;
+        const bool isThisHovered = (hoveredBtn == i);
+        const float r = kTrafficRadius + (isThisHovered ? 0.55f * clampedAnim : 0.0f);
 
-        if (hoveredBtn == i) {
-            brush->SetColor(D2DColor(0xFFFFFF, 0.16f));
-            rt->FillEllipse(el, brush);
+        // Soft liquid glow behind orb when hovered
+        if (clampedAnim > 0.01f && colored) {
+            float glowAlpha = isThisHovered ? 0.34f * clampedAnim : 0.14f * clampedAnim;
+            solid->SetColor(D2DColor(kGlowColors[i], glowAlpha));
+            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, centerY), r + 2.8f, r + 2.8f), solid);
         }
 
-        if (groupHovered && glyphFmt && glyphBrush) {
-            D2D1_RECT_F tr = D2D1::RectF(cx - 6.0f, centerY - 7.0f, cx + 6.0f, centerY + 6.0f);
-            rt->DrawTextW(kGlyphs[i], 1, glyphFmt, tr, glyphBrush);
+        D2D1_ELLIPSE el = D2D1::Ellipse(D2D1::Point2F(cx, centerY), r, r);
+
+        if (colored) {
+            D2D1_GRADIENT_STOP orbStops[2] = {
+                {0.0f, D2DColor(kTopColors[i], 0.96f)},
+                {1.0f, D2DColor(kBotColors[i], 0.96f)},
+            };
+            ID2D1GradientStopCollection* sc = nullptr;
+            if (SUCCEEDED(rt->CreateGradientStopCollection(orbStops, 2, &sc)) && sc) {
+                ID2D1LinearGradientBrush* grad = nullptr;
+                if (SUCCEEDED(rt->CreateLinearGradientBrush(
+                        D2D1::LinearGradientBrushProperties(
+                            D2D1::Point2F(cx, centerY - r), D2D1::Point2F(cx, centerY + r)),
+                        sc, &grad)) && grad) {
+                    rt->FillEllipse(el, grad);
+                    grad->Release();
+                }
+                sc->Release();
+            }
+        } else {
+            // Frosted translucent glass pill when inactive
+            solid->SetColor(D2DColor(0xFFFFFF, 0.16f));
+            rt->FillEllipse(el, solid);
+        }
+
+        // Specular liquid glass crescent highlight in top half
+        {
+            D2D1_GRADIENT_STOP specStops[2] = {
+                {0.0f, D2DColor(0xFFFFFF, colored ? 0.55f : 0.25f)},
+                {1.0f, D2DColor(0xFFFFFF, 0.0f)},
+            };
+            ID2D1GradientStopCollection* sc = nullptr;
+            if (SUCCEEDED(rt->CreateGradientStopCollection(specStops, 2, &sc)) && sc) {
+                ID2D1LinearGradientBrush* spec = nullptr;
+                D2D1_ELLIPSE specEl = D2D1::Ellipse(
+                    D2D1::Point2F(cx, centerY - r * 0.30f), r * 0.72f, r * 0.42f);
+                if (SUCCEEDED(rt->CreateLinearGradientBrush(
+                        D2D1::LinearGradientBrushProperties(
+                            D2D1::Point2F(cx, centerY - r * 0.72f), D2D1::Point2F(cx, centerY + r * 0.12f)),
+                        sc, &spec)) && spec) {
+                    rt->FillEllipse(specEl, spec);
+                    spec->Release();
+                }
+                sc->Release();
+            }
+        }
+
+        // Subtle glass rim
+        solid->SetColor(D2DColor(0xFFFFFF, isThisHovered ? 0.42f : 0.22f));
+        rt->DrawEllipse(el, solid, 0.85f);
+
+        // Smooth vector glyphs inside each orb
+        if (clampedAnim > 0.02f) {
+            solid->SetColor(D2DColor(kGlyphColors[i], 0.88f * clampedAnim));
+            const float w = 1.35f;
+            if (i == 0) {
+                const float d = 2.35f;
+                rt->DrawLine(D2D1::Point2F(cx - d, centerY - d), D2D1::Point2F(cx + d, centerY + d),
+                             solid, w, roundStroke);
+                rt->DrawLine(D2D1::Point2F(cx + d, centerY - d), D2D1::Point2F(cx - d, centerY + d),
+                             solid, w, roundStroke);
+            } else if (i == 1) {
+                const float d = 2.85f;
+                rt->DrawLine(D2D1::Point2F(cx - d, centerY), D2D1::Point2F(cx + d, centerY),
+                             solid, w, roundStroke);
+            } else {
+                const float d = 2.65f;
+                rt->DrawLine(D2D1::Point2F(cx - d, centerY), D2D1::Point2F(cx + d, centerY),
+                             solid, w, roundStroke);
+                rt->DrawLine(D2D1::Point2F(cx, centerY - d), D2D1::Point2F(cx, centerY + d),
+                             solid, w, roundStroke);
+            }
         }
     }
 
-    if (glyphBrush) glyphBrush->Release();
-    brush->Release();
+    if (roundStroke) roundStroke->Release();
+    solid->Release();
 }
 
 inline void StyleDarkListView(HWND lv) {

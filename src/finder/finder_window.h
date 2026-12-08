@@ -1,6 +1,7 @@
 #pragma once
 
 #include "finder_shell.h"
+#include "../mac_ui_theme.h"
 
 #include <d2d1.h>
 #include <dwrite.h>
@@ -8,7 +9,10 @@
 #include <shobjidl.h>
 #include <wrl/client.h>
 
+#include <atomic>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace finder {
@@ -16,6 +20,13 @@ namespace finder {
 enum class ViewMode {
     Details,
     Grid,
+};
+
+enum class ColSchema {
+    None,
+    Normal,
+    ThisPc,
+    RecycleBin,
 };
 
 struct BreadcrumbSegment {
@@ -41,6 +52,23 @@ struct FinderTab {
     D2D1_RECT_F closeRect{};
 };
 
+struct AsyncThumbUpdate {
+    uint64_t gen = 0;
+    int itemIndex = -1;
+    int sysIconIndex = -1;
+    HBITMAP tileBitmap = nullptr;
+};
+
+struct AsyncPreviewResult {
+    uint64_t gen = 0;
+    std::wstring fullPath;
+    std::vector<uint8_t> bgraPixels;
+    int pxW = 0;
+    int pxH = 0;
+    int origW = 0;
+    int origH = 0;
+};
+
 class MacFinderWindow {
 public:
     MacFinderWindow() = default;
@@ -51,11 +79,15 @@ public:
 
     bool Create(const std::wstring& initialPath, const std::wstring& initialSelectName = L"");
     HWND Hwnd() const { return m_hwnd; }
-
-    // Called from message loop before TranslateMessage / DispatchMessage
     bool HandleAccelerator(const MSG& msg);
 
 private:
+    enum class PreviewMode {
+        Auto,
+        ForcedOn,
+        ForcedOff,
+    };
+
     enum class ChromeHitKind {
         None,
         TrafficClose,
@@ -73,6 +105,7 @@ private:
         ViewDetails,
         ViewGrid,
         ToggleHidden,
+        TogglePreview,
         SidebarPlace,
         SidebarDrive,
     };
@@ -95,9 +128,8 @@ private:
     void LayoutChildren();
     void EnsureD2D();
     void DiscardD2D();
-    void RenderChrome();
+    void RenderChrome(HDC targetDc = nullptr);
 
-    // Navigation & tabs
     void AddTab(const std::wstring& path, bool switchTo = true);
     void CloseTab(int index);
     void SwitchToTab(int index);
@@ -106,16 +138,23 @@ private:
     void NavigateBack();
     void NavigateForward();
     void NavigateUp();
-    void RefreshCurrent(const std::wstring& preserveOrSelectName = L"");
+    void RefreshCurrent(const std::wstring& preserveOrSelectName = L"", bool refreshDrives = false);
 
-    // Listing & ListView synchronization
     void RebuildVisibleItems();
-    void SetupListViewColumns();
+    void SetupListViewColumns(bool force = false);
     void PopulateListView(const std::wstring& selectName = L"");
     void ApplyViewMode(ViewMode mode);
     void SelectItemByName(const std::wstring& name);
 
-    // Inline editing / commands
+    // Async icons, grid thumbnails & preview panel
+    void EnsureGridImageList();
+    int GetOrAddGridIconTile(int sysIconIdx);
+    void StartAsyncItemMediaWorker();
+    void ApplyCompletedThumbs();
+    bool IsPreviewPaneVisible() const;
+    void UpdatePreviewForSelection(bool forceReload = false);
+    void ApplyCompletedPreview();
+
     void BeginAddressEdit();
     void CommitAddressEdit();
     void CancelAddressEdit();
@@ -150,12 +189,26 @@ private:
     WNDPROC m_origAddrProc = nullptr;
     WNDPROC m_origSearchProc = nullptr;
 
+    IImageList* m_sysSmallIcons = nullptr;
+    IImageList* m_sysLargeIcons = nullptr;
+    HIMAGELIST m_gridImageList = nullptr;
+    int m_gridTilePx = 0;
+    std::unordered_map<int, int> m_gridPlaceholderMap;
+
     float m_dpiScale = 1.0f;
     bool m_active = true;
     bool m_addressEditing = false;
     bool m_suppressSearchChange = false;
     bool m_trackingMouse = false;
+    bool m_inContextMenu = false;
+    bool m_pendingDirRefresh = false;
     ChromeHit m_hoverHit{};
+    float m_tlHoverAnim = 0.0f;
+    float m_tlHoverTarget = 0.0f;
+
+    ColSchema m_colSchema = ColSchema::None;
+    int m_lastSortCol = -1;
+    bool m_lastSortAsc = true;
 
     std::vector<FinderTab> m_tabs;
     int m_activeTab = 0;
@@ -167,6 +220,7 @@ private:
     std::vector<BreadcrumbSegment> m_breadcrumbs;
 
     D2D1_RECT_F m_newTabRect{};
+    D2D1_RECT_F m_navGroupRect{};
     D2D1_RECT_F m_backRect{};
     D2D1_RECT_F m_fwdRect{};
     D2D1_RECT_F m_upRect{};
@@ -175,21 +229,41 @@ private:
     D2D1_RECT_F m_viewDetailsRect{};
     D2D1_RECT_F m_viewGridRect{};
     D2D1_RECT_F m_hiddenRect{};
+    D2D1_RECT_F m_previewBtnRect{};
     D2D1_RECT_F m_searchRect{};
+
+    // Right preview pane state
+    PreviewMode m_previewMode = PreviewMode::Auto;
+    std::wstring m_previewPath;
+    FinderItem m_previewItemMeta{};
+    std::vector<uint8_t> m_previewPixels;
+    int m_previewPxW = 0;
+    int m_previewPxH = 0;
+    int m_previewOrigW = 0;
+    int m_previewOrigH = 0;
+    bool m_previewLoading = false;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap> m_previewBitmap;
+
+    // Async background generation queues
+    std::atomic<uint64_t> m_thumbGen{0};
+    std::atomic<uint64_t> m_previewGen{0};
+    std::mutex m_thumbMu;
+    std::vector<AsyncThumbUpdate> m_pendingThumbs;
+    std::mutex m_previewMu;
+    AsyncPreviewResult m_pendingPreview;
 
     IContextMenu2* m_activeMenu2 = nullptr;
     IContextMenu3* m_activeMenu3 = nullptr;
     DirWatcher m_watcher;
 
     Microsoft::WRL::ComPtr<ID2D1Factory> m_d2dFactory;
-    Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> m_rt;
+    macui::MacGlassSurface m_glassSurface;
     Microsoft::WRL::ComPtr<IDWriteFactory> m_dwFactory;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fontUi12;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fontUi12Semi;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fontUi11;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fontGlyph11;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fontGlyph14;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fontGlyph10;
 };
 
 }  // namespace finder

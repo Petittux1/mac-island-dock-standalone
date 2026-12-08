@@ -19,8 +19,10 @@ namespace {
 
 constexpr PCWSTR kMonitorWndClass = L"MacActivityMonitor_Wnd";
 constexpr float kTitlebarH = 48.0f;
-constexpr float kFooterH = 44.0f;
+constexpr float kFilterBarH = 38.0f;
+constexpr float kFooterH = 42.0f;
 constexpr float kRailW = 228.0f;
+constexpr UINT_PTR kAnimTimerId = 10;
 
 enum {
     kCmdEndTask = 41001,
@@ -159,7 +161,7 @@ bool MacMonitorWindow::Create() {
     if (!m_hwnd) return false;
 
     m_dpiScale = macui::GetWindowDpiScale(m_hwnd);
-    macui::ApplyMacDarkWindowFrame(m_hwnd);
+    UpdateLiquidGlassMargins();
     SetWindowPos(m_hwnd, nullptr, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
 
@@ -292,7 +294,7 @@ void MacMonitorWindow::ComputeGeometry(float winW, float winH) {
     m_segStartRect = D2D1::RectF(segLeft + oneSeg * 2.0f, segTop, segLeft + segW, segBot);
 
     m_taskmgrRect = D2D1::RectF(winW - 42.0f, 10.0f, winW - 12.0f, 38.0f);
-    m_searchRect = D2D1::RectF(m_taskmgrRect.left - 196.0f, 10.0f, m_taskmgrRect.left - 8.0f, 38.0f);
+    m_searchRect = D2D1::RectF(16.0f, kTitlebarH + 5.0f, std::min(340.0f, winW - 16.0f), kTitlebarH + kFilterBarH - 5.0f);
 
     // Footer buttons
     const float fTop = winH - kFooterH + 8.0f;
@@ -329,7 +331,7 @@ void MacMonitorWindow::LayoutChildren() {
     float winH = macui::PxToDip(rc.bottom - rc.top, m_dpiScale);
     ComputeGeometry(winW, winH);
 
-    int listY = macui::DipToPx(kTitlebarH + 1.0f, m_dpiScale);
+    int listY = macui::DipToPx(kTitlebarH + (m_tab == MonitorTab::Processes ? kFilterBarH : 0.0f) + 1.0f, m_dpiScale);
     int listW = rc.right - rc.left;
     int listH = std::max<int>(40, static_cast<int>(rc.bottom - rc.top) - listY - macui::DipToPx(kFooterH, m_dpiScale));
 
@@ -348,16 +350,30 @@ void MacMonitorWindow::LayoutChildren() {
     }
 }
 
+void MacMonitorWindow::UpdateLiquidGlassMargins() {
+    if (!m_hwnd) return;
+    MARGINS m{
+        (m_tab == MonitorTab::Performance) ? macui::DipToPx(kRailW, m_dpiScale) : 0,
+        0,
+        macui::DipToPx(kTitlebarH, m_dpiScale),
+        0
+    };
+    macui::ApplyMacLiquidGlassBackdrop(m_hwnd, m);
+}
+
 void MacMonitorWindow::SwitchTab(MonitorTab tab) {
     m_tab = tab;
+    UpdateLiquidGlassMargins();
     if (m_procList) ShowWindow(m_procList, tab == MonitorTab::Processes ? SW_SHOW : SW_HIDE);
     if (m_startupList) ShowWindow(m_startupList, tab == MonitorTab::Startup ? SW_SHOW : SW_HIDE);
     if (m_searchEdit) ShowWindow(m_searchEdit, tab == MonitorTab::Processes ? SW_SHOW : SW_HIDE);
     m_statusBanner.clear();
+    LayoutChildren();
     if (tab == MonitorTab::Startup) {
         RefreshStartupList();
+    } else {
+        Render();
     }
-    Render();
 }
 
 void MacMonitorWindow::EnsureD2D() {
@@ -387,73 +403,69 @@ void MacMonitorWindow::EnsureD2D() {
         mkFmt(13.0f, DWRITE_FONT_WEIGHT_NORMAL, macui::kFontIcon, m_fontGlyph12);
         if (m_fontGlyph12) m_fontGlyph12->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
     }
-    if (!m_rt && m_d2dFactory && m_hwnd) {
-        RECT rc{};
-        GetClientRect(m_hwnd, &rc);
-        D2D1_SIZE_U sz = D2D1::SizeU(
-            std::max<UINT>(1, rc.right - rc.left),
-            std::max<UINT>(1, rc.bottom - rc.top));
-        D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties();
-        props.dpiX = 96.0f * m_dpiScale;
-        props.dpiY = 96.0f * m_dpiScale;
-        m_d2dFactory->CreateHwndRenderTarget(props, D2D1::HwndRenderTargetProperties(m_hwnd, sz), &m_rt);
-    }
 }
 
 void MacMonitorWindow::DiscardD2D() {
-    m_rt.Reset();
+    m_rt = nullptr;
+    m_glassSurface.Release();
 }
 
-void MacMonitorWindow::Render() {
+void MacMonitorWindow::Render(HDC targetDc) {
     if (!m_hwnd) return;
     EnsureD2D();
-    if (!m_rt) return;
 
     RECT rc{};
     GetClientRect(m_hwnd, &rc);
-    float winW = macui::PxToDip(rc.right - rc.left, m_dpiScale);
-    float winH = macui::PxToDip(rc.bottom - rc.top, m_dpiScale);
+    int pxW = rc.right - rc.left;
+    int pxH = rc.bottom - rc.top;
+    if (pxW <= 0 || pxH <= 0) return;
+
+    float winW = macui::PxToDip(pxW, m_dpiScale);
+    float winH = macui::PxToDip(pxH, m_dpiScale);
     ComputeGeometry(winW, winH);
 
+    m_rt = m_glassSurface.Begin(m_d2dFactory.Get(), pxW, pxH, m_dpiScale);
+    if (!m_rt) return;
+
     ComPtr<ID2D1SolidColorBrush> brush;
-    if (FAILED(m_rt->CreateSolidColorBrush(macui::kCanvasD2D(), &brush)) || !brush) return;
+    if (FAILED(m_rt->CreateSolidColorBrush(macui::kCanvasD2D(), &brush)) || !brush) {
+        m_rt->EndDraw();
+        m_rt = nullptr;
+        return;
+    }
 
-    m_rt->BeginDraw();
-    m_rt->Clear(macui::kCanvasD2D());
-
-    // Titlebar background
-    brush->SetColor(macui::kTitlebarD2D());
+    // Liquid Glass titlebar tint over Win11 DWM Acrylic
+    brush->SetColor(macui::kGlassTitleTintD2D());
     m_rt->FillRectangle(D2D1::RectF(0, 0, winW, kTitlebarH), brush.Get());
+
+    if (m_tab != MonitorTab::Performance) {
+        brush->SetColor(macui::kCanvasD2D());
+        m_rt->FillRectangle(D2D1::RectF(0, kTitlebarH, winW, winH), brush.Get());
+    } else {
+        brush->SetColor(macui::kCanvasD2D());
+        m_rt->FillRectangle(D2D1::RectF(kRailW, kTitlebarH, winW, winH), brush.Get());
+    }
+
     brush->SetColor(macui::kBorderHairlineD2D());
     m_rt->DrawLine(D2D1::Point2F(0, kTitlebarH + 0.5f), D2D1::Point2F(winW, kTitlebarH + 0.5f), brush.Get(), 1.0f);
 
-    // Traffic lights
+    // Liquid glass animated vector traffic lights
     int hovTl = (m_hoverHit.kind == HitKind::TrafficClose) ? 0
         : (m_hoverHit.kind == HitKind::TrafficMin ? 1
         : (m_hoverHit.kind == HitKind::TrafficMax ? 2 : -1));
-    macui::DrawTrafficLights(m_rt.Get(), m_fontGlyph10.Get(), 24.0f, m_active, hovTl >= 0, hovTl);
+    macui::DrawTrafficLights(m_d2dFactory.Get(), m_rt, 24.0f, m_active, m_tlHoverAnim, hovTl);
 
-    // Segmented pill switcher: 进程 | 性能 | 启动项
+    // Segmented Liquid Glass pill switcher: 进程 | 性能 | 启动项
     {
         D2D1_RECT_F fullSeg = D2D1::RectF(m_segProcRect.left, m_segProcRect.top, m_segStartRect.right, m_segStartRect.bottom);
-        brush->SetColor(macui::kSurfaceD2D());
-        m_rt->FillRoundedRectangle(D2D1::RoundedRect(fullSeg, 8.0f, 8.0f), brush.Get());
-        brush->SetColor(macui::kBorderHairlineD2D());
-        m_rt->DrawRoundedRectangle(D2D1::RoundedRect(fullSeg, 8.0f, 8.0f), brush.Get(), 1.0f);
+        macui::DrawLiquidGlassPill(m_rt, brush.Get(), fullSeg, 9.0f, false, false);
 
         auto drawSeg = [&](const D2D1_RECT_F& r, PCWSTR label, MonitorTab mt, HitKind hk) {
             bool active = (m_tab == mt);
             bool hov = (m_hoverHit.kind == hk);
-            if (active) {
-                brush->SetColor(macui::kSurfaceHoverD2D());
+            if (active || hov) {
                 D2D1_RECT_F inR = D2D1::RectF(r.left + 2.0f, r.top + 2.0f, r.right - 2.0f, r.bottom - 2.0f);
-                m_rt->FillRoundedRectangle(D2D1::RoundedRect(inR, 6.0f, 6.0f), brush.Get());
-                brush->SetColor(macui::D2DColor(0xFFFFFF, 0.10f));
-                m_rt->DrawRoundedRectangle(D2D1::RoundedRect(inR, 6.0f, 6.0f), brush.Get(), 1.0f);
-            } else if (hov) {
-                brush->SetColor(macui::kHoverOverlayD2D());
-                D2D1_RECT_F inR = D2D1::RectF(r.left + 2.0f, r.top + 2.0f, r.right - 2.0f, r.bottom - 2.0f);
-                m_rt->FillRoundedRectangle(D2D1::RoundedRect(inR, 6.0f, 6.0f), brush.Get());
+                macui::DrawLiquidGlassPill(m_rt, brush.Get(), inR, 7.0f, false, true);
             }
             m_fontUi12Semi->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             brush->SetColor(active ? macui::kTextPrimaryD2D() : macui::kTextSecondaryD2D());
@@ -465,10 +477,16 @@ void MacMonitorWindow::Render() {
         drawSeg(m_segStartRect, L"\u542f\u52a8\u9879", MonitorTab::Startup, HitKind::TabStartup);   // 启动项
     }
 
-    // Search box (only on Processes tab)
+    // Filter bar & search box on Processes tab (opaque dark band below glass titlebar)
     if (m_tab == MonitorTab::Processes) {
+        brush->SetColor(macui::kTitlebarD2D());
+        m_rt->FillRectangle(D2D1::RectF(0, kTitlebarH + 1.0f, winW, kTitlebarH + kFilterBarH), brush.Get());
+        brush->SetColor(macui::kBorderHairlineD2D());
+        m_rt->DrawLine(D2D1::Point2F(0, kTitlebarH + kFilterBarH + 0.5f),
+                       D2D1::Point2F(winW, kTitlebarH + kFilterBarH + 0.5f), brush.Get(), 1.0f);
+
         D2D1_ROUNDED_RECT sr = D2D1::RoundedRect(m_searchRect, 8.0f, 8.0f);
-        brush->SetColor(macui::kSurfaceD2D());
+        brush->SetColor(macui::kSurfaceSolidD2D());
         m_rt->FillRoundedRectangle(sr, brush.Get());
         brush->SetColor(GetFocus() == m_searchEdit ? macui::kAccentD2D() : macui::kBorderHairlineD2D());
         m_rt->DrawRoundedRectangle(sr, brush.Get(), 1.0f);
@@ -481,13 +499,10 @@ void MacMonitorWindow::Render() {
                         brush.Get());
     }
 
-    // Fallback Taskmgr button on top right
+    // Fallback Taskmgr glass button on top right
     {
-        D2D1_ROUNDED_RECT tr = D2D1::RoundedRect(m_taskmgrRect, 7.0f, 7.0f);
-        brush->SetColor(m_hoverHit.kind == HitKind::TaskmgrFallback ? macui::kSurfaceHoverD2D() : macui::kSurfaceD2D());
-        m_rt->FillRoundedRectangle(tr, brush.Get());
-        brush->SetColor(macui::kBorderHairlineD2D());
-        m_rt->DrawRoundedRectangle(tr, brush.Get(), 1.0f);
+        macui::DrawLiquidGlassPill(m_rt, brush.Get(), m_taskmgrRect, 7.0f, false,
+                                   m_hoverHit.kind == HitKind::TaskmgrFallback);
         brush->SetColor(m_hoverHit.kind == HitKind::TaskmgrFallback ? macui::kTextPrimaryD2D() : macui::kTextSecondaryD2D());
         WCHAR g = L'\uE9D9';
         m_rt->DrawTextW(&g, 1, m_fontGlyph12.Get(), m_taskmgrRect, brush.Get());
@@ -563,9 +578,14 @@ void MacMonitorWindow::Render() {
         }
     }
 
-    if (m_rt->EndDraw() == D2DERR_RECREATE_TARGET) {
-        DiscardD2D();
+    if (targetDc) {
+        if (!m_glassSurface.EndAndBlit(targetDc)) DiscardD2D();
+    } else {
+        HDC hdc = GetDC(m_hwnd);
+        if (!m_glassSurface.EndAndBlit(hdc)) DiscardD2D();
+        ReleaseDC(m_hwnd, hdc);
     }
+    m_rt = nullptr;
 }
 
 void MacMonitorWindow::DrawAreaChart(const D2D1_RECT_F& rect, const float* values, int count,
@@ -662,8 +682,8 @@ void MacMonitorWindow::DrawAreaChart(const D2D1_RECT_F& rect, const float* value
 }
 
 void MacMonitorWindow::RenderPerformanceView(float winW, float winH, ID2D1SolidColorBrush* brush) {
-    // Left hardware rail
-    brush->SetColor(macui::kSidebarD2D());
+    // Left Liquid Glass hardware rail
+    brush->SetColor(macui::kGlassSidebarTintD2D());
     m_rt->FillRectangle(D2D1::RectF(0, kTitlebarH, kRailW, winH), brush);
     brush->SetColor(macui::kBorderHairlineD2D());
     m_rt->DrawLine(D2D1::Point2F(kRailW + 0.5f, kTitlebarH), D2D1::Point2F(kRailW + 0.5f, winH), brush, 1.0f);
@@ -684,15 +704,8 @@ void MacMonitorWindow::RenderPerformanceView(float winW, float winH, ID2D1SolidC
                         (card.category != PerfCategory::Gpu || card.gpuIndex == m_perfGpuIndex);
         bool hov = (m_hoverHit.kind == HitKind::PerfNavCard && m_hoverHit.index == static_cast<int>(i));
 
-        D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(card.rect, 8.0f, 8.0f);
-        if (selected) {
-            brush->SetColor(macui::kSurfaceD2D());
-            m_rt->FillRoundedRectangle(rr, brush);
-            brush->SetColor(macui::kBorderHairlineD2D());
-            m_rt->DrawRoundedRectangle(rr, brush, 1.0f);
-        } else if (hov) {
-            brush->SetColor(macui::kHoverOverlayD2D());
-            m_rt->FillRoundedRectangle(rr, brush);
+        if (selected || hov) {
+            macui::DrawLiquidGlassPill(m_rt, brush, card.rect, 8.0f, false, selected || hov);
         }
 
         std::wstring title, sub;
@@ -1302,6 +1315,7 @@ LRESULT MacMonitorWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_DPICHANGED: {
             m_dpiScale = static_cast<float>(HIWORD(wParam)) / 96.0f;
             DiscardD2D();
+            UpdateLiquidGlassMargins();
             const auto* prc = reinterpret_cast<const RECT*>(lParam);
             SetWindowPos(m_hwnd, nullptr, prc->left, prc->top,
                          prc->right - prc->left, prc->bottom - prc->top,
@@ -1312,20 +1326,13 @@ LRESULT MacMonitorWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         case WM_SIZE:
             m_sampler.SetMinimized(wParam == SIZE_MINIMIZED);
-            if (m_rt) {
-                RECT rc{};
-                GetClientRect(m_hwnd, &rc);
-                m_rt->Resize(D2D1::SizeU(
-                    std::max<UINT>(1, rc.right - rc.left),
-                    std::max<UINT>(1, rc.bottom - rc.top)));
-            }
             LayoutChildren();
             Render();
             return 0;
         case WM_PAINT: {
             PAINTSTRUCT ps{};
-            BeginPaint(m_hwnd, &ps);
-            Render();
+            HDC hdc = BeginPaint(m_hwnd, &ps);
+            Render(hdc);
             EndPaint(m_hwnd, &ps);
             return 0;
         }
@@ -1354,6 +1361,11 @@ LRESULT MacMonitorWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             float dipY = macui::PxToDip(GET_Y_LPARAM(lParam), m_dpiScale);
             Hit h = HitTest(dipX, dipY);
             SetCursor(LoadCursorW(nullptr, h.kind != HitKind::None ? IDC_HAND : IDC_ARROW));
+            float newTarget = macui::IsOverTrafficLightsGroup(dipX, dipY, 24.0f) ? 1.0f : 0.0f;
+            if (newTarget != m_tlHoverTarget) {
+                m_tlHoverTarget = newTarget;
+                SetTimer(m_hwnd, kAnimTimerId, 16, nullptr);
+            }
             if (h != m_hoverHit) {
                 m_hoverHit = h;
                 Render();
@@ -1362,8 +1374,22 @@ LRESULT MacMonitorWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         case WM_MOUSELEAVE:
             m_trackingMouse = false;
+            m_tlHoverTarget = 0.0f;
+            SetTimer(m_hwnd, kAnimTimerId, 16, nullptr);
             if (m_hoverHit.kind != HitKind::None) {
                 m_hoverHit = {};
+                Render();
+            }
+            return 0;
+        case WM_TIMER:
+            if (wParam == kAnimTimerId) {
+                float diff = m_tlHoverTarget - m_tlHoverAnim;
+                if (std::fabs(diff) <= 0.04f) {
+                    m_tlHoverAnim = m_tlHoverTarget;
+                    KillTimer(m_hwnd, kAnimTimerId);
+                } else {
+                    m_tlHoverAnim += diff * 0.28f;
+                }
                 Render();
             }
             return 0;

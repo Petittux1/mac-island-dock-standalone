@@ -1,6 +1,7 @@
 #pragma once
 
 #include "perf_sampler.h"
+#include "../mac_ui_theme.h"
 
 #include <commctrl.h>
 #include <d2d1.h>
@@ -78,7 +79,8 @@ private:
     void LayoutChildren();
     void EnsureD2D();
     void DiscardD2D();
-    void Render();
+    void UpdateLiquidGlassMargins();
+    void Render(HDC targetDc = nullptr);
 
     void SwitchTab(MonitorTab tab);
     void RebuildFilteredProcesses();
@@ -114,6 +116,8 @@ private:
     bool m_active = true;
     bool m_trackingMouse = false;
     Hit m_hoverHit{};
+    float m_tlHoverAnim = 0.0f;
+    float m_tlHoverTarget = 0.0f;
 
     MonitorTab m_tab = MonitorTab::Processes;
     PerfCategory m_perfCategory = PerfCategory::Cpu;
@@ -145,7 +149,8 @@ private:
     std::vector<PerfNavItem> m_perfCards;
 
     Microsoft::WRL::ComPtr<ID2D1Factory> m_d2dFactory;
-    Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> m_rt;
+    macui::MacGlassSurface m_glassSurface;
+    ID2D1DCRenderTarget* m_rt = nullptr;  // valid only during Render()
     Microsoft::WRL::ComPtr<IDWriteFactory> m_dwFactory;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fontUi11;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_fontUi12;

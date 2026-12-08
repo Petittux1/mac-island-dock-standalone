@@ -4,9 +4,11 @@
 #include <ole2.h>
 #include <shellapi.h>
 #include <shlwapi.h>
+#include <wincodec.h>
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <cstring>
 #include <cwctype>
 #include <unordered_map>
 
@@ -25,6 +27,12 @@ std::wstring ToLower(std::wstring s) {
         c = static_cast<wchar_t>(std::towlower(c));
     }
     return s;
+}
+
+std::wstring GetExtensionLower(const std::wstring& name) {
+    size_t dot = name.find_last_of(L'.');
+    if (dot == std::wstring::npos) return L"";
+    return ToLower(name.substr(dot));
 }
 
 std::wstring KnownFolderPath(REFKNOWNFOLDERID id) {
@@ -115,6 +123,69 @@ bool IsDriveRootPath(const std::wstring& p) {
     return p.size() == 3 && iswalpha(p[0]) && p[1] == L':' && (p[2] == L'\\' || p[2] == L'/');
 }
 
+HBITMAP DecodeImageViaWic(const std::wstring& path, int maxDim) {
+    ComPtr<IWICImagingFactory> wic;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&wic))) || !wic) {
+        return nullptr;
+    }
+    ComPtr<IWICBitmapDecoder> dec;
+    if (FAILED(wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+                                              WICDecodeMetadataCacheOnDemand, &dec)) || !dec) {
+        return nullptr;
+    }
+    ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(dec->GetFrame(0, &frame)) || !frame) return nullptr;
+
+    UINT srcW = 0, srcH = 0;
+    if (FAILED(frame->GetSize(&srcW, &srcH)) || srcW == 0 || srcH == 0) return nullptr;
+
+    UINT dstW = srcW, dstH = srcH;
+    if (maxDim > 0 && (srcW > static_cast<UINT>(maxDim) || srcH > static_cast<UINT>(maxDim))) {
+        double scale = static_cast<double>(maxDim) / static_cast<double>(std::max(srcW, srcH));
+        dstW = std::max<UINT>(1, static_cast<UINT>(srcW * scale + 0.5));
+        dstH = std::max<UINT>(1, static_cast<UINT>(srcH * scale + 0.5));
+    }
+
+    ComPtr<IWICBitmapSource> source = frame;
+    if (dstW != srcW || dstH != srcH) {
+        ComPtr<IWICBitmapScaler> scaler;
+        if (SUCCEEDED(wic->CreateBitmapScaler(&scaler)) && scaler &&
+            SUCCEEDED(scaler->Initialize(frame.Get(), dstW, dstH, WICBitmapInterpolationModeFant))) {
+            source = scaler;
+        }
+    }
+
+    ComPtr<IWICFormatConverter> conv;
+    if (FAILED(wic->CreateFormatConverter(&conv)) || !conv) return nullptr;
+    if (FAILED(conv->Initialize(source.Get(), GUID_WICPixelFormat32bppPBGRA,
+                                WICBitmapDitherTypeNone, nullptr, 0.0,
+                                WICBitmapPaletteTypeCustom))) {
+        return nullptr;
+    }
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = static_cast<LONG>(dstW);
+    bmi.bmiHeader.biHeight = -static_cast<LONG>(dstH);
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP hBmp = CreateDIBSection(nullptr, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!hBmp || !bits) {
+        if (hBmp) DeleteObject(hBmp);
+        return nullptr;
+    }
+
+    UINT stride = dstW * 4;
+    if (FAILED(conv->CopyPixels(nullptr, stride, stride * dstH, static_cast<BYTE*>(bits)))) {
+        DeleteObject(hBmp);
+        return nullptr;
+    }
+    return hBmp;
+}
+
 }  // namespace
 
 bool IsVirtualThisPc(const std::wstring& path) {
@@ -129,6 +200,20 @@ bool IsRealDirectoryPath(const std::wstring& path) {
     if (path.empty() || IsVirtualThisPc(path) || IsVirtualRecycleBin(path)) return false;
     DWORD attr = GetFileAttributesW(path.c_str());
     return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+bool IsImageExt(const std::wstring& nameOrPath) {
+    std::wstring ext = GetExtensionLower(nameOrPath);
+    return ext == L".jpg" || ext == L".jpeg" || ext == L".png" || ext == L".webp" ||
+           ext == L".bmp" || ext == L".gif" || ext == L".tif" || ext == L".tiff" ||
+           ext == L".heic" || ext == L".avif" || ext == L".ico" || ext == L".jfif";
+}
+
+bool IsPreviewableMediaExt(const std::wstring& nameOrPath) {
+    if (IsImageExt(nameOrPath)) return true;
+    std::wstring ext = GetExtensionLower(nameOrPath);
+    return ext == L".mp4" || ext == L".mkv" || ext == L".mov" || ext == L".avi" ||
+           ext == L".webm" || ext == L".wmv" || ext == L".m4v" || ext == L".pdf";
 }
 
 std::wstring NormalizeDirectoryPath(const std::wstring& path) {
@@ -156,7 +241,6 @@ std::wstring GetParentNavigationPath(const std::wstring& path) {
     if (IsDriveRootPath(norm)) {
         return kPathThisPc;
     }
-    // UNC root \\server\share -> go to This PC if at top level
     if (norm.size() > 2 && norm[0] == L'\\' && norm[1] == L'\\') {
         size_t sep = norm.find_last_of(L'\\');
         if (sep == std::wstring::npos || sep <= 2) return kPathThisPc;
@@ -209,16 +293,17 @@ bool EnumerateDirectory(const std::wstring& path, bool showHidden, std::vector<F
         return false;
     }
 
-    int genericDirIcon = -1;
-    {
+    static int s_genericDirIcon = -1;
+    if (s_genericDirIcon < 0) {
         SHFILEINFOW sfi{};
         if (SHGetFileInfoW(L"folder", FILE_ATTRIBUTE_DIRECTORY, &sfi, sizeof(sfi),
                            SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES)) {
-            genericDirIcon = sfi.iIcon;
+            s_genericDirIcon = sfi.iIcon;
         }
     }
 
-    out.reserve(128);
+    // Pure zero-disk-seek fast pass: NO per-file SHGetFileInfo without SHGFI_USEFILEATTRIBUTES!
+    out.reserve(256);
     do {
         if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) {
             continue;
@@ -238,34 +323,20 @@ bool EnumerateDirectory(const std::wstring& path, bool showHidden, std::vector<F
         if (item.isDir) {
             item.sizeBytes = 0;
             item.typeLabel = L"\u6587\u4ef6\u5939";  // 文件夹
-            SHFILEINFOW sfi{};
-            if (SHGetFileInfoW(item.fullPath.c_str(), FILE_ATTRIBUTE_DIRECTORY, &sfi, sizeof(sfi),
-                               SHGFI_SYSICONINDEX | SHGFI_TYPENAME)) {
-                item.iconIndex = sfi.iIcon;
-                if (sfi.szTypeName[0]) item.typeLabel = sfi.szTypeName;
-            } else {
-                item.iconIndex = genericDirIcon;
-            }
+            item.iconIndex = s_genericDirIcon;
+            item.needsAsyncIcon = (fd.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0;
         } else {
             ULARGE_INTEGER sz{};
             sz.LowPart = fd.nFileSizeLow;
             sz.HighPart = fd.nFileSizeHigh;
             item.sizeBytes = sz.QuadPart;
 
-            size_t dot = item.name.find_last_of(L'.');
-            std::wstring extLower = (dot != std::wstring::npos) ? ToLower(item.name.substr(dot)) : L"";
-            if (NeedsPerFileIcon(extLower)) {
-                SHFILEINFOW sfi{};
-                if (SHGetFileInfoW(item.fullPath.c_str(), FILE_ATTRIBUTE_NORMAL, &sfi, sizeof(sfi),
-                                   SHGFI_SYSICONINDEX | SHGFI_TYPENAME)) {
-                    item.iconIndex = sfi.iIcon;
-                    item.typeLabel = sfi.szTypeName[0] ? sfi.szTypeName : L"\u5e94\u7528\u7a0b\u5e8f";
-                }
-            } else {
-                auto meta = LookupCachedExtensionMeta(extLower);
-                item.iconIndex = meta.iconIndex;
-                item.typeLabel = meta.typeLabel;
-            }
+            std::wstring extLower = GetExtensionLower(item.name);
+            auto meta = LookupCachedExtensionMeta(extLower);
+            item.iconIndex = meta.iconIndex;
+            item.typeLabel = meta.typeLabel;
+            item.isPreviewable = IsPreviewableMediaExt(item.name);
+            item.needsAsyncIcon = NeedsPerFileIcon(extLower) || item.isPreviewable;
         }
 
         out.push_back(std::move(item));
@@ -451,6 +522,241 @@ bool EnumerateRecycleBin(std::vector<FinderItem>& out) {
     return true;
 }
 
+int FetchExactSystemIconIndex(const std::wstring& fullPath, bool isDir) {
+    if (fullPath.empty()) return -1;
+    SHFILEINFOW sfi{};
+    if (SHGetFileInfoW(fullPath.c_str(),
+                       isDir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL,
+                       &sfi, sizeof(sfi), SHGFI_SYSICONINDEX)) {
+        return sfi.iIcon;
+    }
+    return -1;
+}
+
+HBITMAP LoadShellThumbnailHBitmap(const std::wstring& fullPath, int targetPx) {
+    if (fullPath.empty() || targetPx <= 0) return nullptr;
+
+    ComPtr<IShellItem> shellItem;
+    if (SUCCEEDED(SHCreateItemFromParsingName(fullPath.c_str(), nullptr, IID_PPV_ARGS(&shellItem))) &&
+        shellItem) {
+        ComPtr<IShellItemImageFactory> imgFactory;
+        if (SUCCEEDED(shellItem.As(&imgFactory)) && imgFactory) {
+            HBITMAP hBmp = nullptr;
+            SIZE sz{targetPx, targetPx};
+            if (SUCCEEDED(imgFactory->GetImage(sz, SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK, &hBmp)) &&
+                hBmp) {
+                return hBmp;
+            }
+            if (IsImageExt(fullPath)) {
+                if (SUCCEEDED(imgFactory->GetImage(sz, SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK, &hBmp)) &&
+                    hBmp) {
+                    return hBmp;
+                }
+            }
+        }
+    }
+
+    if (IsImageExt(fullPath)) {
+        return DecodeImageViaWic(fullPath, targetPx);
+    }
+    return nullptr;
+}
+
+bool QueryImageDimensions(const std::wstring& fullPath, int& widthOut, int& heightOut) {
+    widthOut = 0;
+    heightOut = 0;
+    if (!IsImageExt(fullPath)) return false;
+
+    ComPtr<IWICImagingFactory> wic;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&wic))) || !wic) {
+        return false;
+    }
+    ComPtr<IWICBitmapDecoder> dec;
+    if (FAILED(wic->CreateDecoderFromFilename(fullPath.c_str(), nullptr, GENERIC_READ,
+                                              WICDecodeMetadataCacheOnDemand, &dec)) || !dec) {
+        return false;
+    }
+    ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(dec->GetFrame(0, &frame)) || !frame) return false;
+    UINT w = 0, h = 0;
+    if (SUCCEEDED(frame->GetSize(&w, &h)) && w > 0 && h > 0) {
+        widthOut = static_cast<int>(w);
+        heightOut = static_cast<int>(h);
+        return true;
+    }
+    return false;
+}
+
+std::vector<uint8_t> ExtractBgraPixels(HBITMAP hBmp, int& wOut, int& hOut) {
+    wOut = 0;
+    hOut = 0;
+    if (!hBmp) return {};
+    BITMAP bm{};
+    if (!GetObjectW(hBmp, sizeof(bm), &bm) || bm.bmWidth <= 0 || bm.bmHeight == 0) {
+        return {};
+    }
+    const int w = bm.bmWidth;
+    const int h = std::abs(bm.bmHeight);
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h;  // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    std::vector<uint8_t> pixels(static_cast<size_t>(w) * h * 4);
+    HDC hdc = GetDC(nullptr);
+    int scan = GetDIBits(hdc, hBmp, 0, static_cast<UINT>(h), pixels.data(), &bmi, DIB_RGB_COLORS);
+    ReleaseDC(nullptr, hdc);
+    if (scan == 0) return {};
+
+    // Fix XRGB thumbnails whose alpha byte was left at 0 by shell handlers
+    bool anyAlphaNonZero = false;
+    for (size_t i = 3; i < pixels.size(); i += 4) {
+        if (pixels[i] != 0) {
+            anyAlphaNonZero = true;
+            break;
+        }
+    }
+    if (!anyAlphaNonZero) {
+        for (size_t i = 3; i < pixels.size(); i += 4) {
+            pixels[i] = 255;
+        }
+    } else {
+        // Ensure premultiplied/saturated RGB never exceeds alpha if straight vs premul ambiguous
+        for (size_t i = 0; i < pixels.size(); i += 4) {
+            uint8_t a = pixels[i + 3];
+            uint8_t mx = std::max({pixels[i], pixels[i + 1], pixels[i + 2]});
+            if (mx > a) {
+                pixels[i] = static_cast<uint8_t>((static_cast<unsigned>(pixels[i]) * a) / 255);
+                pixels[i + 1] = static_cast<uint8_t>((static_cast<unsigned>(pixels[i + 1]) * a) / 255);
+                pixels[i + 2] = static_cast<uint8_t>((static_cast<unsigned>(pixels[i + 2]) * a) / 255);
+            }
+        }
+    }
+
+    wOut = w;
+    hOut = h;
+    return pixels;
+}
+
+HBITMAP ComposeThumbnailTile(HBITMAP srcBmp, int tileSize) {
+    if (!srcBmp || tileSize <= 0) return nullptr;
+    int srcW = 0, srcH = 0;
+    std::vector<uint8_t> src = ExtractBgraPixels(srcBmp, srcW, srcH);
+    if (src.empty() || srcW <= 0 || srcH <= 0) return nullptr;
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = tileSize;
+    bmi.bmiHeader.biHeight = -tileSize;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* dstBits = nullptr;
+    HBITMAP dstBmp = CreateDIBSection(nullptr, &bmi, DIB_RGB_COLORS, &dstBits, nullptr, 0);
+    if (!dstBmp || !dstBits) {
+        if (dstBmp) DeleteObject(dstBmp);
+        return nullptr;
+    }
+
+    auto* dst = static_cast<uint32_t*>(dstBits);
+    const uint32_t bgPx = 0xFF1B1D24;
+    const uint32_t borderPx = 0xFF2D313C;
+
+    const int pad = std::max(4, tileSize / 16);
+    const int avail = std::max(8, tileSize - pad * 2);
+    double scale = std::min(static_cast<double>(avail) / srcW, static_cast<double>(avail) / srcH);
+    int drawW = std::max(1, static_cast<int>(srcW * scale + 0.5));
+    int drawH = std::max(1, static_cast<int>(srcH * scale + 0.5));
+    int offX = (tileSize - drawW) / 2;
+    int offY = (tileSize - drawH) / 2;
+
+    for (int y = 0; y < tileSize; y++) {
+        for (int x = 0; x < tileSize; x++) {
+            bool onFrame = (x == offX - 1 || x == offX + drawW) && (y >= offY - 1 && y <= offY + drawH);
+            bool onFrameH = (y == offY - 1 || y == offY + drawH) && (x >= offX - 1 && x <= offX + drawW);
+            dst[y * tileSize + x] = (onFrame || onFrameH) ? borderPx : bgPx;
+        }
+    }
+
+    for (int dy = 0; dy < drawH; dy++) {
+        float sy = (drawH > 1) ? (static_cast<float>(dy) * (srcH - 1) / (drawH - 1)) : 0.0f;
+        int y0 = static_cast<int>(sy);
+        int y1 = std::min(y0 + 1, srcH - 1);
+        float fy = sy - y0;
+
+        for (int dx = 0; dx < drawW; dx++) {
+            float sx = (drawW > 1) ? (static_cast<float>(dx) * (srcW - 1) / (drawW - 1)) : 0.0f;
+            int x0 = static_cast<int>(sx);
+            int x1 = std::min(x0 + 1, srcW - 1);
+            float fx = sx - x0;
+
+            auto sampleChan = [&](int ch) -> float {
+                float p00 = src[(y0 * srcW + x0) * 4 + ch];
+                float p10 = src[(y0 * srcW + x1) * 4 + ch];
+                float p01 = src[(y1 * srcW + x0) * 4 + ch];
+                float p11 = src[(y1 * srcW + x1) * 4 + ch];
+                float top = p00 + (p10 - p00) * fx;
+                float bot = p01 + (p11 - p01) * fx;
+                return top + (bot - top) * fy;
+            };
+
+            float sa = sampleChan(3) / 255.0f;
+            float invA = 1.0f - sa;
+            uint32_t outB = std::clamp<int>(static_cast<int>(sampleChan(0) + 0x24 * invA + 0.5f), 0, 255);
+            uint32_t outG = std::clamp<int>(static_cast<int>(sampleChan(1) + 0x1D * invA + 0.5f), 0, 255);
+            uint32_t outR = std::clamp<int>(static_cast<int>(sampleChan(2) + 0x1B * invA + 0.5f), 0, 255);
+            dst[(offY + dy) * tileSize + (offX + dx)] = 0xFF000000u | (outR << 16) | (outG << 8) | outB;
+        }
+    }
+
+    return dstBmp;
+}
+
+HBITMAP ComposeIconTile(HIMAGELIST sysLargeIcons, int sysIconIdx, int tileSize) {
+    if (!sysLargeIcons || sysIconIdx < 0 || tileSize <= 0) return nullptr;
+
+    HDC screen = GetDC(nullptr);
+    HDC memDc = CreateCompatibleDC(screen);
+    ReleaseDC(nullptr, screen);
+    if (!memDc) return nullptr;
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = tileSize;
+    bmi.bmiHeader.biHeight = -tileSize;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP hBmp = CreateDIBSection(memDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!hBmp || !bits) {
+        if (hBmp) DeleteObject(hBmp);
+        DeleteDC(memDc);
+        return nullptr;
+    }
+
+    auto* px = static_cast<uint32_t*>(bits);
+    for (int i = 0; i < tileSize * tileSize; i++) px[i] = 0xFF14151A;
+
+    HBITMAP old = static_cast<HBITMAP>(SelectObject(memDc, hBmp));
+    int iconW = 48, iconH = 48;
+    ImageList_GetIconSize(sysLargeIcons, &iconW, &iconH);
+    int drawW = std::min(iconW, tileSize - 8);
+    int drawH = std::min(iconH, tileSize - 8);
+    int x = (tileSize - drawW) / 2;
+    int y = (tileSize - drawH) / 2;
+    ImageList_DrawEx(sysLargeIcons, sysIconIdx, memDc, x, y, drawW, drawH,
+                     macui::kCanvasColorRef, CLR_NONE, ILD_NORMAL);
+    SelectObject(memDc, old);
+    DeleteDC(memDc);
+    return hBmp;
+}
+
 bool ShowNativeShellContextMenu(
     HWND owner,
     const std::wstring& currentDir,
@@ -460,12 +766,21 @@ bool ShowNativeShellContextMenu(
     IContextMenu3** activeMenu3) {
     if (!owner || selectedItems.empty()) return false;
 
+    struct MenuPtrResetGuard {
+        IContextMenu2** m2;
+        IContextMenu3** m3;
+        ~MenuPtrResetGuard() {
+            if (m2) *m2 = nullptr;
+            if (m3) *m3 = nullptr;
+        }
+    } guard{activeMenu2, activeMenu3};
+
     ComPtr<IShellFolder> desktop;
     if (FAILED(SHGetDesktopFolder(&desktop)) || !desktop) return false;
 
     ComPtr<IShellFolder> parentFolder;
-    std::vector<UniquePidl> ownedPidls;
-    std::vector<LPCITEMIDLIST> rawPidls;
+    std::vector<UniquePidl> ownedAbsPidls;
+    std::vector<LPCITEMIDLIST> childPidls;
 
     if (IsVirtualRecycleBin(currentDir)) {
         UniquePidl binPidl;
@@ -479,55 +794,38 @@ bool ShowNativeShellContextMenu(
         }
         for (const auto& item : selectedItems) {
             if (item.recyclePidl.Valid()) {
-                rawPidls.push_back(item.recyclePidl.Get());
-            }
-        }
-    } else if (IsVirtualThisPc(currentDir)) {
-        UniquePidl pcPidl;
-        if (FAILED(SHGetKnownFolderIDList(FOLDERID_ComputerFolder, 0, nullptr, pcPidl.OutParam())) ||
-            !pcPidl.Valid()) {
-            return false;
-        }
-        if (FAILED(desktop->BindToObject(pcPidl.Get(), nullptr, IID_PPV_ARGS(&parentFolder))) ||
-            !parentFolder) {
-            return false;
-        }
-        for (const auto& item : selectedItems) {
-            LPITEMIDLIST rel = nullptr;
-            if (SUCCEEDED(parentFolder->ParseDisplayName(
-                    owner, nullptr, const_cast<LPWSTR>(item.fullPath.c_str()), nullptr, &rel, nullptr)) &&
-                rel) {
-                ownedPidls.emplace_back(rel);
-                rawPidls.push_back(rel);
+                childPidls.push_back(item.recyclePidl.Get());
             }
         }
     } else {
-        std::wstring dir = NormalizeDirectoryPath(currentDir);
-        UniquePidl dirPidl;
-        if (FAILED(SHParseDisplayName(dir.c_str(), nullptr, dirPidl.OutParam(), 0, nullptr)) ||
-            !dirPidl.Valid()) {
-            return false;
-        }
-        if (FAILED(desktop->BindToObject(dirPidl.Get(), nullptr, IID_PPV_ARGS(&parentFolder))) ||
-            !parentFolder) {
-            return false;
-        }
+        // Canonical Windows shell binding: SHParseDisplayName + SHBindToParent on full paths
         for (const auto& item : selectedItems) {
-            LPITEMIDLIST rel = nullptr;
-            if (SUCCEEDED(parentFolder->ParseDisplayName(
-                    owner, nullptr, const_cast<LPWSTR>(item.name.c_str()), nullptr, &rel, nullptr)) &&
-                rel) {
-                ownedPidls.emplace_back(rel);
-                rawPidls.push_back(rel);
+            if (item.fullPath.empty()) continue;
+            UniquePidl abs;
+            if (FAILED(SHParseDisplayName(item.fullPath.c_str(), nullptr, abs.OutParam(), 0, nullptr)) ||
+                !abs.Valid()) {
+                continue;
             }
+            PCUITEMID_CHILD relChild = nullptr;
+            if (!parentFolder) {
+                if (FAILED(SHBindToParent(abs.Get(), IID_PPV_ARGS(&parentFolder), &relChild)) ||
+                    !parentFolder || !relChild) {
+                    continue;
+                }
+            } else {
+                relChild = ILFindLastID(abs.Get());
+                if (!relChild) continue;
+            }
+            childPidls.push_back(relChild);
+            ownedAbsPidls.push_back(std::move(abs));
         }
     }
 
-    if (rawPidls.empty()) return false;
+    if (!parentFolder || childPidls.empty()) return false;
 
     ComPtr<IContextMenu> cm;
     if (FAILED(parentFolder->GetUIObjectOf(
-            owner, static_cast<UINT>(rawPidls.size()), rawPidls.data(),
+            owner, static_cast<UINT>(childPidls.size()), childPidls.data(),
             IID_IContextMenu, nullptr, reinterpret_cast<void**>(cm.GetAddressOf()))) ||
         !cm) {
         return false;
@@ -540,7 +838,8 @@ bool ShowNativeShellContextMenu(
     if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) {
         flags |= CMF_EXTENDEDVERBS;
     }
-    if (FAILED(cm->QueryContextMenu(hMenu, 0, 1, 0x7FFF, flags))) {
+    HRESULT qhr = cm->QueryContextMenu(hMenu, 0, 1, 0x7FFF, flags);
+    if (FAILED(qhr)) {
         DestroyMenu(hMenu);
         return false;
     }
@@ -552,6 +851,7 @@ bool ShowNativeShellContextMenu(
     if (activeMenu2) *activeMenu2 = cm2.Get();
     if (activeMenu3) *activeMenu3 = cm3.Get();
 
+    SetForegroundWindow(owner);
     UINT cmd = TrackPopupMenuEx(
         hMenu,
         TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN,
@@ -564,9 +864,18 @@ bool ShowNativeShellContextMenu(
     if (activeMenu3) *activeMenu3 = nullptr;
 
     if (cmd >= 1 && cmd <= 0x7FFF) {
+        std::string ansiDir;
+        if (IsRealDirectoryPath(currentDir)) {
+            int n = WideCharToMultiByte(CP_ACP, 0, currentDir.c_str(), -1, nullptr, 0, nullptr, nullptr);
+            if (n > 1) {
+                ansiDir.resize(static_cast<size_t>(n));
+                WideCharToMultiByte(CP_ACP, 0, currentDir.c_str(), -1, ansiDir.data(), n, nullptr, nullptr);
+            }
+        }
+
         CMINVOKECOMMANDINFOEX ici{};
         ici.cbSize = sizeof(ici);
-        ici.fMask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE;
+        ici.fMask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE | CMIC_MASK_ASYNCOK;
         if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) ici.fMask |= CMIC_MASK_CONTROL_DOWN;
         if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) ici.fMask |= CMIC_MASK_SHIFT_DOWN;
         ici.hwnd = owner;
@@ -574,9 +883,8 @@ bool ShowNativeShellContextMenu(
         ici.lpVerbW = MAKEINTRESOURCEW(cmd - 1);
         ici.nShow = SW_SHOWNORMAL;
         ici.ptInvoke = screenPt;
-        if (IsRealDirectoryPath(currentDir)) {
-            ici.lpDirectoryW = currentDir.c_str();
-        }
+        if (!ansiDir.empty()) ici.lpDirectory = ansiDir.c_str();
+        if (IsRealDirectoryPath(currentDir)) ici.lpDirectoryW = currentDir.c_str();
         cm->InvokeCommand(reinterpret_cast<CMINVOKECOMMANDINFO*>(&ici));
     }
 
@@ -863,7 +1171,6 @@ void DirWatcher::Watch(HWND notifyWnd, const std::wstring& dirPath) {
                 if (GetOverlappedResult(hDir, &ov, &transferred, FALSE) && transferred > 0) {
                     PostMessageW(notifyWnd, WM_APP_DIR_CHANGED, 0, 0);
                 }
-                // Brief coalesce delay so burst writes don't spam UI refreshes
                 if (WaitForSingleObject(stopEv, 120) == WAIT_OBJECT_0) {
                     break;
                 }

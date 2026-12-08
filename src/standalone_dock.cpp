@@ -73,6 +73,21 @@ std::wstring FileNameFromPath(const std::wstring& path) {
     return pos == std::wstring::npos ? path : path.substr(pos + 1);
 }
 
+std::wstring ResolveSiblingMacFinder() {
+    WCHAR mod[MAX_PATH]{};
+    DWORD n = GetModuleFileNameW(nullptr, mod, ARRAYSIZE(mod));
+    if (n > 0 && n < ARRAYSIZE(mod)) {
+        if (WCHAR* slash = wcsrchr(mod, L'\\')) {
+            *(slash + 1) = L'\0';
+            std::wstring cand = std::wstring(mod) + L"MacFinder.exe";
+            if (GetFileAttributesW(cand.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                return cand;
+            }
+        }
+    }
+    return L"";
+}
+
 std::wstring StripExeExt(const std::wstring& name) {
     if (name.size() > 4 && _wcsicmp(name.c_str() + name.size() - 4, L".exe") == 0) {
         return name.substr(0, name.size() - 4);
@@ -588,10 +603,13 @@ void StandaloneDock::RebuildItems() {
         di.isPinned = true;
 
         std::wstring pinFile = ToLower(FileNameFromPath(pin.target));
+        const bool isExplorerPin = (pinFile == L"explorer.exe");
         for (size_t i = 0; i < ctx.list.size(); i++) {
             if (winMatched[i]) continue;
+            std::wstring winFile = ToLower(FileNameFromPath(ctx.list[i].exePath));
             if (ctx.list[i].key == di.key ||
-                ToLower(FileNameFromPath(ctx.list[i].exePath)) == pinFile) {
+                winFile == pinFile ||
+                (isExplorerPin && winFile == L"macfinder.exe")) {
                 di.windows.push_back(ctx.list[i].hwnd);
                 winMatched[i] = true;
             }
@@ -1494,9 +1512,14 @@ void StandaloneDock::LaunchTarget(const std::wstring& target, const std::wstring
         m_items[itemIdx].bounceStart = QpcSeconds();
         StartAnimTimer();
     }
+    std::wstring effectiveTarget = target;
+    if (!asAdmin && args.empty() && ToLower(FileNameFromPath(target)) == L"explorer.exe") {
+        std::wstring finder = ResolveSiblingMacFinder();
+        if (!finder.empty()) effectiveTarget = std::move(finder);
+    }
     SHELLEXECUTEINFOW sei{sizeof(sei)};
     sei.lpVerb = asAdmin ? L"runas" : L"open";
-    sei.lpFile = target.c_str();
+    sei.lpFile = effectiveTarget.c_str();
     sei.lpParameters = args.empty() ? nullptr : args.c_str();
     sei.nShow = SW_SHOWNORMAL;
     ShellExecuteExW(&sei);

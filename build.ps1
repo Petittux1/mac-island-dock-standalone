@@ -114,11 +114,12 @@ if ($Target -eq 'all' -or $Target -eq 'finder') {
         'finder\finder_shell.cpp', 'finder\finder_window.cpp', 'finder\main_finder.cpp'
     ) 'finder_objs'
 
-    $finderExe = Join-Path $buildDir 'MacFinder.exe'
+    $finderOutName = if (Get-Process -Name 'MacFinder' -ErrorAction SilentlyContinue) { 'MacFinder_new.exe' } else { 'MacFinder.exe' }
+    $finderExe = Join-Path $buildDir $finderOutName
     $finderLibs = @(
         '-mwindows', '-municode',
         '-lole32', '-loleaut32', '-lshell32', '-lshlwapi', '-ldwmapi',
-        '-lcomctl32', '-lgdi32', '-ld2d1', '-ldwrite', '-lpropsys',
+        '-lcomctl32', '-lgdi32', '-ld2d1', '-ldwrite', '-lpropsys', '-lwindowscodecs',
         '-luuid', '-luxtheme', '-luser32', '-ladvapi32', '-lshcore'
     )
     Write-Host "Linking $finderExe..."
@@ -133,7 +134,8 @@ if ($Target -eq 'all' -or $Target -eq 'monitor') {
         'monitor\perf_sampler.cpp', 'monitor\monitor_window.cpp', 'monitor\main_monitor.cpp'
     ) 'monitor_objs'
 
-    $monExe = Join-Path $buildDir 'MacActivityMonitor.exe'
+    $monOutName = if (Get-Process -Name 'MacActivityMonitor' -ErrorAction SilentlyContinue) { 'MacActivityMonitor_new.exe' } else { 'MacActivityMonitor.exe' }
+    $monExe = Join-Path $buildDir $monOutName
     $monLibs = @(
         '-mwindows', '-municode',
         '-lole32', '-loleaut32', '-lshell32', '-ldwmapi',

@@ -4,6 +4,23 @@ $buildDir = Join-Path (Split-Path -Parent $PSScriptRoot) 'build'
 $exe = Join-Path $buildDir 'MacIslandDock.exe'
 $newExe = Join-Path $buildDir 'MacIslandDock_new.exe'
 
+foreach ($pair in @(
+    @{ Name = 'MacFinder'; Exe = 'MacFinder.exe'; NewExe = 'MacFinder_new.exe' },
+    @{ Name = 'MacActivityMonitor'; Exe = 'MacActivityMonitor.exe'; NewExe = 'MacActivityMonitor_new.exe' }
+)) {
+    $dstPath = Join-Path $buildDir $pair.Exe
+    $srcPath = Join-Path $buildDir $pair.NewExe
+    if (Test-Path $srcPath) {
+        if (Get-Process -Name $pair.Name -ErrorAction SilentlyContinue) {
+            Write-Host "Stopping running $($pair.Name)..."
+            Stop-Process -Name $pair.Name -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Milliseconds 300
+        }
+        Move-Item -Path $srcPath -Destination $dstPath -Force
+        Write-Host ("Swapped in updated {0} ({1:N2} MiB)" -f $pair.Exe, ((Get-Item $dstPath).Length / 1MB))
+    }
+}
+
 if (Get-Process -Name 'MacIslandDock' -ErrorAction SilentlyContinue) {
     Write-Host "Stopping running MacIslandDock..."
     if (Test-Path $exe) {

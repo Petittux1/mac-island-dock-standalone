@@ -1,10 +1,10 @@
 #pragma once
 
 #include <windows.h>
+#include <commctrl.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <cstdint>
-#include <functional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -66,7 +66,7 @@ struct FinderItem {
     std::wstring name;
     std::wstring fullPath;
     std::wstring typeLabel;
-    std::wstring extraColumn;  // Recycle Bin original location or drive capacity summary
+    std::wstring extraColumn;
     uint64_t sizeBytes = 0;
     uint64_t freeBytes = 0;
     FILETIME modifiedTime{};
@@ -74,13 +74,16 @@ struct FinderItem {
     bool isHidden = false;
     bool isDrive = false;
     bool isRecycleItem = false;
+    bool isPreviewable = false;
+    bool needsAsyncIcon = false;
     int iconIndex = -1;
+    int gridImageIndex = -1;
     UniquePidl recyclePidl;
 };
 
 struct DriveInfo {
-    std::wstring root;         // e.g. L"C:\\"
-    std::wstring displayName;  // e.g. L"\u672c\u5730\u78c1\u76d8 (C:)"
+    std::wstring root;
+    std::wstring displayName;
     std::wstring typeLabel;
     uint64_t totalBytes = 0;
     uint64_t freeBytes = 0;
@@ -96,6 +99,8 @@ struct SidebarPlace {
 bool IsVirtualThisPc(const std::wstring& path);
 bool IsVirtualRecycleBin(const std::wstring& path);
 bool IsRealDirectoryPath(const std::wstring& path);
+bool IsPreviewableMediaExt(const std::wstring& nameOrPath);
+bool IsImageExt(const std::wstring& nameOrPath);
 
 std::vector<SidebarPlace> GetSidebarPlaces();
 std::wstring GetParentNavigationPath(const std::wstring& path);
@@ -104,6 +109,14 @@ std::wstring NormalizeDirectoryPath(const std::wstring& path);
 bool EnumerateDirectory(const std::wstring& path, bool showHidden, std::vector<FinderItem>& out);
 bool EnumerateThisPc(std::vector<FinderItem>& itemsOut, std::vector<DriveInfo>& drivesOut);
 bool EnumerateRecycleBin(std::vector<FinderItem>& out);
+
+// Thumbnail & preview helpers (call from worker thread with COM initialized)
+int FetchExactSystemIconIndex(const std::wstring& fullPath, bool isDir);
+HBITMAP LoadShellThumbnailHBitmap(const std::wstring& fullPath, int targetPx);
+bool QueryImageDimensions(const std::wstring& fullPath, int& widthOut, int& heightOut);
+HBITMAP ComposeThumbnailTile(HBITMAP srcBmp, int tileSize);
+HBITMAP ComposeIconTile(HIMAGELIST sysLargeIcons, int sysIconIdx, int tileSize);
+std::vector<uint8_t> ExtractBgraPixels(HBITMAP hBmp, int& wOut, int& hOut);
 
 bool ShowNativeShellContextMenu(
     HWND owner,
@@ -130,7 +143,6 @@ std::wstring CreateNewTextFile(const std::wstring& dir);
 void OpenPathInTerminal(const std::wstring& dir);
 void OpenInStockExplorer(const std::wstring& dir);
 
-// Watches a single real filesystem directory and posts WM_APP_DIR_CHANGED on changes.
 class DirWatcher {
 public:
     DirWatcher() = default;
