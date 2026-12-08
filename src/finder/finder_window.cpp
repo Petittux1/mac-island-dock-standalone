@@ -22,6 +22,8 @@ constexpr float kTopChromeH = kTitlebarH + kToolbarH;
 constexpr float kSidebarW = 204.0f;
 constexpr float kPreviewW = 248.0f;
 constexpr float kStatusH = 24.0f;
+constexpr float kGridZoomDips[] = {64.0f, 80.0f, 96.0f, 120.0f, 152.0f, 192.0f};
+constexpr int kGridZoomCount = static_cast<int>(sizeof(kGridZoomDips) / sizeof(kGridZoomDips[0]));
 
 constexpr UINT_PTR kSearchDebounceTimerId = 1;
 constexpr UINT_PTR kAnimTimerId = 2;
@@ -213,6 +215,7 @@ void MacFinderWindow::CreateChildControls() {
     }
     EnsureGridImageList();
     macui::StyleDarkListView(m_list);
+    SetWindowSubclass(m_list, ListWheelSubclassProc, 0x4D414357, reinterpret_cast<DWORD_PTR>(this));
 
     int fontPx = -macui::DipToPx(13.0f, m_dpiScale);
     m_editFont = CreateFontW(fontPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
@@ -243,7 +246,8 @@ void MacFinderWindow::CreateChildControls() {
 }
 
 void MacFinderWindow::EnsureGridImageList() {
-    int wantPx = macui::DipToPx(96.0f, m_dpiScale);
+    float tileDip = kGridZoomDips[std::clamp(m_gridZoomIdx, 0, kGridZoomCount - 1)];
+    int wantPx = macui::DipToPx(tileDip, m_dpiScale);
     if (m_gridImageList && m_gridTilePx == wantPx) return;
     if (m_gridImageList) {
         ImageList_Destroy(m_gridImageList);
@@ -251,12 +255,95 @@ void MacFinderWindow::EnsureGridImageList() {
     }
     m_gridTilePx = wantPx;
     m_gridPlaceholderMap.clear();
+    for (auto& t : m_tabs) {
+        for (auto& it : t.items) {
+            it.gridImageIndex = -1;
+        }
+    }
     m_gridImageList = ImageList_Create(wantPx, wantPx, ILC_COLOR32, 64, 64);
     if (m_list && m_gridImageList) {
         ListView_SetImageList(m_list, m_gridImageList, LVSIL_NORMAL);
-        ListView_SetIconSpacing(m_list, macui::DipToPx(118.0f, m_dpiScale),
-                                macui::DipToPx(134.0f, m_dpiScale));
+        ListView_SetIconSpacing(m_list,
+                                macui::DipToPx(tileDip + 22.0f, m_dpiScale),
+                                macui::DipToPx(tileDip + 38.0f, m_dpiScale));
     }
+}
+
+void MacFinderWindow::AdjustZoom(int wheelDelta) {
+    FinderTab* tab = ActiveTab();
+    if (!tab) return;
+    m_wheelAccum += wheelDelta;
+    int steps = m_wheelAccum / WHEEL_DELTA;
+    if (steps == 0) return;
+    m_wheelAccum -= steps * WHEEL_DELTA;
+
+    bool changed = false;
+    while (steps > 0) {
+        if (tab->viewMode == ViewMode::Details) {
+            tab->viewMode = ViewMode::Grid;
+            m_gridZoomIdx = 0;
+            changed = true;
+        } else if (m_gridZoomIdx + 1 < kGridZoomCount) {
+            m_gridZoomIdx++;
+            changed = true;
+        }
+        steps--;
+    }
+    while (steps < 0) {
+        if (tab->viewMode == ViewMode::Grid) {
+            if (m_gridZoomIdx > 0) {
+                m_gridZoomIdx--;
+                changed = true;
+            } else {
+                tab->viewMode = ViewMode::Details;
+                changed = true;
+            }
+        }
+        steps++;
+    }
+    if (!changed) return;
+
+    std::wstring selName;
+    int selRow = ListView_GetNextItem(m_list, -1, LVNI_SELECTED);
+    if (selRow >= 0 && selRow < static_cast<int>(tab->visibleIndices.size())) {
+        selName = tab->items[tab->visibleIndices[selRow]].name;
+    }
+
+    EnsureGridImageList();
+    DWORD lvView = (tab->viewMode == ViewMode::Grid) ? LV_VIEW_ICON : LV_VIEW_DETAILS;
+    SendMessageW(m_list, LVM_SETVIEW, lvView, 0);
+    PopulateListView(selName);
+    if (tab->viewMode == ViewMode::Grid) {
+        StartAsyncItemMediaWorker();
+    }
+    RenderChrome();
+}
+
+void MacFinderWindow::ResetZoom() {
+    FinderTab* tab = ActiveTab();
+    if (!tab) return;
+    m_wheelAccum = 0;
+    m_gridZoomIdx = 2;
+    tab->viewMode = ViewMode::Grid;
+    EnsureGridImageList();
+    SendMessageW(m_list, LVM_SETVIEW, LV_VIEW_ICON, 0);
+    PopulateListView();
+    StartAsyncItemMediaWorker();
+    RenderChrome();
+}
+
+LRESULT CALLBACK MacFinderWindow::ListWheelSubclassProc(
+    HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
+    UINT_PTR uIdSubclass, DWORD_PTR dwRefData) {
+    auto* self = reinterpret_cast<MacFinderWindow*>(dwRefData);
+    if (msg == WM_MOUSEWHEEL && self && (GET_KEYSTATE_WPARAM(wParam) & MK_CONTROL) != 0) {
+        self->AdjustZoom(GET_WHEEL_DELTA_WPARAM(wParam));
+        return 0;
+    }
+    if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, ListWheelSubclassProc, uIdSubclass);
+    }
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
 }
 
 int MacFinderWindow::GetOrAddGridIconTile(int sysIconIdx) {
@@ -948,6 +1035,10 @@ void MacFinderWindow::RenderChrome(HDC targetDc) {
             if (GetDiskFreeSpaceExW(tab->currentPath.c_str(), &freeB, nullptr, nullptr)) {
                 status += L"   \u00b7   \u53ef\u7528 " + macui::FormatBytesZh(freeB.QuadPart);
             }
+        }
+        if (tab && tab->viewMode == ViewMode::Grid) {
+            int px = static_cast<int>(kGridZoomDips[std::clamp(m_gridZoomIdx, 0, kGridZoomCount - 1)]);
+            status += L"   \u00b7   \u7f29\u7565\u56fe " + std::to_wstring(px) + L"px (Ctrl+\u6eda\u8f6e)";
         }
 
         brush->SetColor(macui::kTextSecondaryD2D());
@@ -1900,6 +1991,19 @@ bool MacFinderWindow::HandleAccelerator(const MSG& msg) {
         return true;
     }
 
+    if (ctrl && !alt && (vk == VK_OEM_PLUS || vk == VK_ADD)) {
+        AdjustZoom(WHEEL_DELTA);
+        return true;
+    }
+    if (ctrl && !alt && (vk == VK_OEM_MINUS || vk == VK_SUBTRACT)) {
+        AdjustZoom(-WHEEL_DELTA);
+        return true;
+    }
+    if (ctrl && !alt && (vk == '0' || vk == VK_NUMPAD0)) {
+        ResetZoom();
+        return true;
+    }
+
     if (inTextEdit) {
         return false;
     }
@@ -2120,6 +2224,12 @@ LRESULT MacFinderWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             return 0;
         }
+        case WM_MOUSEWHEEL:
+            if ((GET_KEYSTATE_WPARAM(wParam) & MK_CONTROL) != 0) {
+                AdjustZoom(GET_WHEEL_DELTA_WPARAM(wParam));
+                return 0;
+            }
+            break;
         case WM_XBUTTONUP: {
             WORD xb = GET_XBUTTON_WPARAM(wParam);
             if (xb == XBUTTON1) NavigateBack();

@@ -122,6 +122,8 @@ private:
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK AddressEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK SearchEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    static LRESULT CALLBACK ListWheelSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
+                                                  UINT_PTR uIdSubclass, DWORD_PTR dwRefData);
 
     LRESULT OnMessage(UINT msg, WPARAM wParam, LPARAM lParam);
     void CreateChildControls();
@@ -144,6 +146,8 @@ private:
     void SetupListViewColumns(bool force = false);
     void PopulateListView(const std::wstring& selectName = L"");
     void ApplyViewMode(ViewMode mode);
+    void AdjustZoom(int wheelDelta);
+    void ResetZoom();
     void SelectItemByName(const std::wstring& name);
 
     // Async icons, grid thumbnails & preview panel
@@ -193,6 +197,8 @@ private:
     IImageList* m_sysLargeIcons = nullptr;
     HIMAGELIST m_gridImageList = nullptr;
     int m_gridTilePx = 0;
+    int m_gridZoomIdx = 2;  // index into kGridZoomDips (96 DIP default)
+    int m_wheelAccum = 0;
     std::unordered_map<int, int> m_gridPlaceholderMap;
 
     float m_dpiScale = 1.0f;
