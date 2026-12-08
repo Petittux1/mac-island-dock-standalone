@@ -3,11 +3,51 @@
 
 #include <commctrl.h>
 #include <ole2.h>
+#include <psapi.h>
 #include <shellapi.h>
+#include <shlobj.h>
 
+#include <cstdio>
 #include <string>
 
 namespace {
+
+LONG WINAPI FinderCrashFilter(EXCEPTION_POINTERS* ep) {
+    if (ep && ep->ExceptionRecord) {
+        PWSTR local = nullptr;
+        std::wstring logPath = L"finder_crash.log";
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local)) && local) {
+            std::wstring dir = std::wstring(local) + L"\\MacIslandDock";
+            CreateDirectoryW(dir.c_str(), nullptr);
+            logPath = dir + L"\\finder_crash.log";
+            CoTaskMemFree(local);
+        }
+
+        WCHAR modName[MAX_PATH] = L"<unknown>";
+        uintptr_t rva = reinterpret_cast<uintptr_t>(ep->ExceptionRecord->ExceptionAddress);
+        HMODULE hMod = nullptr;
+        if (GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<PCWSTR>(ep->ExceptionRecord->ExceptionAddress),
+                &hMod) &&
+            hMod) {
+            GetModuleFileNameW(hMod, modName, ARRAYSIZE(modName));
+            rva -= reinterpret_cast<uintptr_t>(hMod);
+        }
+
+        FILE* fp = _wfopen(logPath.c_str(), L"a+, ccs=UTF-8");
+        if (fp) {
+            SYSTEMTIME st{};
+            GetLocalTime(&st);
+            fwprintf(fp, L"[%04u-%02u-%02u %02u:%02u:%02u.%03u] code=0x%08lX mod=%s +0x%llX\n",
+                     st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+                     ep->ExceptionRecord->ExceptionCode, modName,
+                     static_cast<unsigned long long>(rva));
+            fclose(fp);
+        }
+    }
+    return EXCEPTION_EXECUTE_HANDLER;
+}
 
 std::wstring UnquoteTrim(std::wstring s) {
     while (!s.empty() && (s.front() == L' ' || s.front() == L'\t' || s.front() == L'"')) {
@@ -19,26 +59,32 @@ std::wstring UnquoteTrim(std::wstring s) {
     return s;
 }
 
-void ParseInitialLaunchTarget(std::wstring& outDir, std::wstring& outSelectName) {
+void ParseInitialLaunchTarget(std::wstring& outDir, std::wstring& outSelectName,
+                              std::wstring& testCtxPath) {
     outDir = finder::kPathThisPc;
     outSelectName.clear();
+    testCtxPath.clear();
 
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (!argv) return;
+
+    if (argc >= 3 && _wcsicmp(argv[1], L"--test-ctxmenu") == 0) {
+        testCtxPath = UnquoteTrim(argv[2]);
+        LocalFree(argv);
+        return;
+    }
 
     std::wstring rawArg;
     for (int i = 1; i < argc; i++) {
         if (i > 1) rawArg.push_back(L' ');
         rawArg += argv[i];
     }
-    // Re-check single argument when /select,path was passed split across argv
     std::wstring arg1 = (argc >= 2) ? argv[1] : L"";
     LocalFree(argv);
 
     if (arg1.empty()) return;
 
-    // Handle /select,"path" or /select,path
     std::wstring trimmed = UnquoteTrim(rawArg);
     if (_wcsnicmp(trimmed.c_str(), L"/select,", 8) == 0) {
         std::wstring target = UnquoteTrim(trimmed.substr(8));
@@ -79,6 +125,7 @@ void ParseInitialLaunchTarget(std::wstring& outDir, std::wstring& outSelectName)
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+    SetUnhandledExceptionFilter(FinderCrashFilter);
     OleInitialize(nullptr);
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&icc);
@@ -86,7 +133,14 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
 
     std::wstring initialDir;
     std::wstring selectName;
-    ParseInitialLaunchTarget(initialDir, selectName);
+    std::wstring testCtxPath;
+    ParseInitialLaunchTarget(initialDir, selectName, testCtxPath);
+
+    if (!testCtxPath.empty()) {
+        bool ok = finder::TestNativeShellContextMenu(testCtxPath);
+        OleUninitialize();
+        return ok ? 0 : 2;
+    }
 
     finder::MacFinderWindow win;
     if (!win.Create(initialDir, selectName)) {

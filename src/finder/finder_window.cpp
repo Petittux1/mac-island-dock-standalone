@@ -156,7 +156,7 @@ bool MacFinderWindow::Create(const std::wstring& initialPath, const std::wstring
         WS_EX_ACCEPTFILES,
         kFinderWndClass,
         L"\u8bbf\u8fbe - \u6587\u4ef6\u7ba1\u7406",
-        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN,
         x, y, winW, winH,
         nullptr, nullptr, hInst, this);
     if (!m_hwnd) return false;
@@ -1710,17 +1710,19 @@ void MacFinderWindow::ShowContextMenuAt(POINT screenPt) {
 
     m_inContextMenu = true;
     m_pendingDirRefresh = false;
+    m_thumbGen.fetch_add(1, std::memory_order_release);
+    m_previewGen.fetch_add(1, std::memory_order_release);
 
+    bool invoked = false;
     auto sel = GetSelectedItems();
     if (!sel.empty()) {
-        ShowNativeShellContextMenu(m_hwnd, tab->currentPath, sel, screenPt, &m_activeMenu2, &m_activeMenu3);
-        m_pendingDirRefresh = true;
+        ShowNativeShellContextMenu(m_hwnd, tab->currentPath, sel, screenPt, &invoked);
     } else {
         ShowEmptyAreaMenuAt(screenPt);
     }
 
     m_inContextMenu = false;
-    if (m_pendingDirRefresh) {
+    if (invoked || m_pendingDirRefresh) {
         m_pendingDirRefresh = false;
         RefreshCurrent();
     }
@@ -1938,23 +1940,13 @@ LRESULT CALLBACK MacFinderWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
 }
 
 LRESULT MacFinderWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
-    if (m_activeMenu3) {
-        if (msg == WM_INITMENUPOPUP || msg == WM_DRAWITEM ||
-            msg == WM_MEASUREITEM || msg == WM_MENUCHAR) {
-            LRESULT res = 0;
-            if (SUCCEEDED(m_activeMenu3->HandleMenuMsg2(msg, wParam, lParam, &res))) {
-                return (msg == WM_MENUCHAR) ? res : (msg == WM_INITMENUPOPUP ? 0 : TRUE);
-            }
-        }
-    } else if (m_activeMenu2) {
-        if (msg == WM_INITMENUPOPUP || msg == WM_DRAWITEM || msg == WM_MEASUREITEM) {
-            if (SUCCEEDED(m_activeMenu2->HandleMenuMsg(msg, wParam, lParam))) {
-                return (msg == WM_INITMENUPOPUP ? 0 : TRUE);
-            }
-        }
-    }
-
     switch (msg) {
+        case WM_NCLBUTTONDBLCLK:
+            if (wParam == HTCAPTION) {
+                ShowWindow(m_hwnd, IsZoomed(m_hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+                return 0;
+            }
+            break;
         case WM_NCCALCSIZE: {
             LRESULT out = 0;
             if (macui::HandleBorderlessNcCalcSize(m_hwnd, wParam, lParam, &out)) return out;
@@ -2196,20 +2188,27 @@ LRESULT MacFinderWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             return 0;
         case WM_APP_THUMBS_READY:
-            ApplyCompletedThumbs();
+            if (!m_inContextMenu) ApplyCompletedThumbs();
             return 0;
         case WM_APP_PREVIEW_READY:
-            ApplyCompletedPreview();
+            if (!m_inContextMenu) ApplyCompletedPreview();
             return 0;
         case WM_NOTIFY: {
             auto* nmh = reinterpret_cast<NMHDR*>(lParam);
-            if (!nmh || nmh->hwndFrom != m_list) break;
+            if (!nmh) break;
+            LRESULT hdrRes = 0;
+            if (macui::HandleDarkHeaderCustomDraw(m_list, nmh, &hdrRes)) {
+                return hdrRes;
+            }
+            if (nmh->hwndFrom != m_list) break;
             switch (nmh->code) {
                 case NM_DBLCLK:
                     OpenSelection();
                     return 0;
                 case LVN_ITEMCHANGED:
-                    UpdatePreviewForSelection(false);
+                    if (!m_inContextMenu && (GetAsyncKeyState(VK_RBUTTON) & 0x8000) == 0) {
+                        UpdatePreviewForSelection(false);
+                    }
                     RenderChrome();
                     return 0;
                 case LVN_COLUMNCLICK: {

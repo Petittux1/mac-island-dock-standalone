@@ -155,7 +155,7 @@ bool MacMonitorWindow::Create() {
         0,
         kMonitorWndClass,
         L"\u6d3b\u52a8\u76d1\u89c6\u5668",  // 活动监视器
-        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN,
         x, y, winW, winH,
         nullptr, nullptr, hInst, this);
     if (!m_hwnd) return false;
@@ -337,9 +337,19 @@ void MacMonitorWindow::LayoutChildren() {
 
     if (m_procList) {
         SetWindowPos(m_procList, nullptr, 0, listY, listW, listH, SWP_NOZORDER | SWP_NOACTIVATE);
+        int fixedOther = 0;
+        for (int c = 1; c < 7; c++) fixedOther += ListView_GetColumnWidth(m_procList, c);
+        int scrollW = GetSystemMetrics(SM_CXVSCROLL) + 6;
+        int col0 = std::max<int>(macui::DipToPx(240.0f, m_dpiScale), listW - fixedOther - scrollW);
+        ListView_SetColumnWidth(m_procList, 0, col0);
     }
     if (m_startupList) {
         SetWindowPos(m_startupList, nullptr, 0, listY, listW, listH, SWP_NOZORDER | SWP_NOACTIVATE);
+        int fixedFirst3 = 0;
+        for (int c = 0; c < 3; c++) fixedFirst3 += ListView_GetColumnWidth(m_startupList, c);
+        int scrollW = GetSystemMetrics(SM_CXVSCROLL) + 6;
+        int col3 = std::max<int>(macui::DipToPx(280.0f, m_dpiScale), listW - fixedFirst3 - scrollW);
+        ListView_SetColumnWidth(m_startupList, 3, col3);
     }
     if (m_searchEdit) {
         int sx = macui::DipToPx(m_searchRect.left + 26.0f, m_dpiScale);
@@ -1276,6 +1286,12 @@ LRESULT CALLBACK MacMonitorWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, L
 
 LRESULT MacMonitorWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
+        case WM_NCLBUTTONDBLCLK:
+            if (wParam == HTCAPTION) {
+                ShowWindow(m_hwnd, IsZoomed(m_hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+                return 0;
+            }
+            break;
         case WM_NCCALCSIZE: {
             LRESULT out = 0;
             if (macui::HandleBorderlessNcCalcSize(m_hwnd, wParam, lParam, &out)) return out;
@@ -1438,6 +1454,11 @@ LRESULT MacMonitorWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_NOTIFY: {
             auto* nmh = reinterpret_cast<NMHDR*>(lParam);
             if (!nmh) break;
+            LRESULT hdrRes = 0;
+            if (macui::HandleDarkHeaderCustomDraw(m_procList, nmh, &hdrRes) ||
+                macui::HandleDarkHeaderCustomDraw(m_startupList, nmh, &hdrRes)) {
+                return hdrRes;
+            }
             if (nmh->hwndFrom == m_procList) {
                 if (nmh->code == LVN_GETDISPINFOW) {
                     auto* disp = reinterpret_cast<NMLVDISPINFOW*>(lParam);
@@ -1502,12 +1523,21 @@ LRESULT MacMonitorWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                         int row = static_cast<int>(cd->nmcd.dwItemSpec);
                         bool sel = (ListView_GetItemState(m_procList, row, LVIS_SELECTED) & LVIS_SELECTED) != 0;
                         cd->clrTextBk = sel ? macui::kSelectionBgRef : macui::kCanvasColorRef;
-                        cd->clrText = (cd->iSubItem == 0) ? macui::kTextPrimaryRef : macui::kTextSecondaryRef;
+                        cd->clrText = RGB(240, 243, 250);
                         if (m_snap && row >= 0 && row < static_cast<int>(m_procIndices.size())) {
                             const auto& pr = m_snap->processes[m_procIndices[row]];
-                            if (cd->iSubItem == 2 && pr.cpuPercent >= 50.0) cd->clrText = RGB(255, 85, 74);
-                            else if (cd->iSubItem == 2 && pr.cpuPercent >= 15.0) cd->clrText = RGB(255, 175, 50);
-                            else if (cd->iSubItem == 4 && pr.gpuPercent >= 30.0) cd->clrText = RGB(191, 110, 248);
+                            if (cd->iSubItem == 2) {
+                                if (pr.cpuPercent >= 50.0) cd->clrText = RGB(255, 92, 82);
+                                else if (pr.cpuPercent >= 15.0) cd->clrText = RGB(255, 184, 64);
+                                else if (pr.cpuPercent < 0.05) cd->clrText = RGB(192, 198, 212);
+                            } else if (cd->iSubItem == 4) {
+                                if (pr.gpuPercent >= 30.0) cd->clrText = RGB(198, 124, 252);
+                                else if (pr.gpuPercent < 0.05) cd->clrText = RGB(192, 198, 212);
+                            } else if (cd->iSubItem == 5 && pr.diskBytesPerSec <= 100.0) {
+                                cd->clrText = RGB(192, 198, 212);
+                            } else if (cd->iSubItem == 1) {
+                                cd->clrText = RGB(205, 212, 224);
+                            }
                         }
                         return CDRF_NEWFONT;
                     }
@@ -1526,7 +1556,7 @@ LRESULT MacMonitorWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                         int row = static_cast<int>(cd->nmcd.dwItemSpec);
                         bool sel = (ListView_GetItemState(m_startupList, row, LVIS_SELECTED) & LVIS_SELECTED) != 0;
                         cd->clrTextBk = sel ? macui::kSelectionBgRef : macui::kCanvasColorRef;
-                        cd->clrText = (cd->iSubItem == 0) ? macui::kTextPrimaryRef : macui::kTextSecondaryRef;
+                        cd->clrText = (cd->iSubItem == 0) ? RGB(240, 243, 250) : RGB(205, 212, 224);
                         if (cd->iSubItem == 1 && row >= 0 && row < static_cast<int>(m_startupItems.size())) {
                             cd->clrText = m_startupItems[row].enabled ? RGB(48, 209, 88) : RGB(125, 130, 145);
                         }

@@ -298,7 +298,7 @@ inline bool IsOverTrafficLightsGroup(float dipX, float dipY, float centerY) {
     return dipX >= left && dipX <= right && dipY >= (centerY - 11.0f) && dipY <= (centerY + 11.0f);
 }
 
-// Liquid-glass animated vector traffic lights with specular crescent and centered rounded glyphs.
+// Liquid-glass animated vector traffic lights (no ×/−/+ glyphs on hover).
 inline void DrawTrafficLights(ID2D1Factory* factory, ID2D1RenderTarget* rt,
                               float centerY, bool windowActive, float hoverAnim,
                               int hoveredBtn) {
@@ -307,17 +307,9 @@ inline void DrawTrafficLights(ID2D1Factory* factory, ID2D1RenderTarget* rt,
     static const uint32_t kTopColors[3] = {0xFF7B74, 0xFFD052, 0x46E05C};
     static const uint32_t kBotColors[3] = {0xE03E36, 0xDE9610, 0x18A12F};
     static const uint32_t kGlowColors[3] = {0xFF5F57, 0xFEBC2E, 0x28C840};
-    static const uint32_t kGlyphColors[3] = {0x5A0D0A, 0x613B00, 0x064011};
 
     ID2D1SolidColorBrush* solid = nullptr;
     if (FAILED(rt->CreateSolidColorBrush(D2DColor(0xFFFFFF), &solid)) || !solid) return;
-
-    ID2D1StrokeStyle* roundStroke = nullptr;
-    factory->CreateStrokeStyle(
-        D2D1::StrokeStyleProperties(
-            D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
-            D2D1_LINE_JOIN_ROUND),
-        nullptr, 0, &roundStroke);
 
     const bool colored = windowActive || hoverAnim > 0.05f;
     const float clampedAnim = std::clamp(hoverAnim, 0.0f, 1.0f);
@@ -329,7 +321,7 @@ inline void DrawTrafficLights(ID2D1Factory* factory, ID2D1RenderTarget* rt,
 
         // Soft liquid glow behind orb when hovered
         if (clampedAnim > 0.01f && colored) {
-            float glowAlpha = isThisHovered ? 0.34f * clampedAnim : 0.14f * clampedAnim;
+            float glowAlpha = isThisHovered ? 0.36f * clampedAnim : 0.14f * clampedAnim;
             solid->SetColor(D2DColor(kGlowColors[i], glowAlpha));
             rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, centerY), r + 2.8f, r + 2.8f), solid);
         }
@@ -362,7 +354,7 @@ inline void DrawTrafficLights(ID2D1Factory* factory, ID2D1RenderTarget* rt,
         // Specular liquid glass crescent highlight in top half
         {
             D2D1_GRADIENT_STOP specStops[2] = {
-                {0.0f, D2DColor(0xFFFFFF, colored ? 0.55f : 0.25f)},
+                {0.0f, D2DColor(0xFFFFFF, colored ? 0.58f : 0.25f)},
                 {1.0f, D2DColor(0xFFFFFF, 0.0f)},
             };
             ID2D1GradientStopCollection* sc = nullptr;
@@ -382,35 +374,65 @@ inline void DrawTrafficLights(ID2D1Factory* factory, ID2D1RenderTarget* rt,
         }
 
         // Subtle glass rim
-        solid->SetColor(D2DColor(0xFFFFFF, isThisHovered ? 0.42f : 0.22f));
+        solid->SetColor(D2DColor(0xFFFFFF, isThisHovered ? 0.46f : 0.22f));
         rt->DrawEllipse(el, solid, 0.85f);
-
-        // Smooth vector glyphs inside each orb
-        if (clampedAnim > 0.02f) {
-            solid->SetColor(D2DColor(kGlyphColors[i], 0.88f * clampedAnim));
-            const float w = 1.35f;
-            if (i == 0) {
-                const float d = 2.35f;
-                rt->DrawLine(D2D1::Point2F(cx - d, centerY - d), D2D1::Point2F(cx + d, centerY + d),
-                             solid, w, roundStroke);
-                rt->DrawLine(D2D1::Point2F(cx + d, centerY - d), D2D1::Point2F(cx - d, centerY + d),
-                             solid, w, roundStroke);
-            } else if (i == 1) {
-                const float d = 2.85f;
-                rt->DrawLine(D2D1::Point2F(cx - d, centerY), D2D1::Point2F(cx + d, centerY),
-                             solid, w, roundStroke);
-            } else {
-                const float d = 2.65f;
-                rt->DrawLine(D2D1::Point2F(cx - d, centerY), D2D1::Point2F(cx + d, centerY),
-                             solid, w, roundStroke);
-                rt->DrawLine(D2D1::Point2F(cx, centerY - d), D2D1::Point2F(cx, centerY + d),
-                             solid, w, roundStroke);
-            }
-        }
     }
 
-    if (roundStroke) roundStroke->Release();
     solid->Release();
+}
+
+inline bool HandleDarkHeaderCustomDraw(HWND listView, NMHDR* nmh, LRESULT* out) {
+    if (!listView || !nmh || !out || nmh->code != NM_CUSTOMDRAW) return false;
+    HWND hdr = ListView_GetHeader(listView);
+    if (!hdr || nmh->hwndFrom != hdr) return false;
+
+    auto* cd = reinterpret_cast<NMCUSTOMDRAW*>(nmh);
+    if (cd->dwDrawStage == CDDS_PREPAINT) {
+        *out = CDRF_NOTIFYITEMDRAW;
+        return true;
+    }
+    if (cd->dwDrawStage == CDDS_ITEMPREPAINT) {
+        int idx = static_cast<int>(cd->dwItemSpec);
+        WCHAR text[256]{};
+        HDITEMW hdi{};
+        hdi.mask = HDI_TEXT | HDI_FORMAT;
+        hdi.pszText = text;
+        hdi.cchTextMax = ARRAYSIZE(text);
+        Header_GetItem(hdr, idx, &hdi);
+
+        const bool hot = (cd->uItemState & (CDIS_HOT | CDIS_SELECTED)) != 0;
+        HBRUSH bgBrush = CreateSolidBrush(hot ? RGB(36, 40, 52) : kTitlebarColorRef);
+        FillRect(cd->hdc, &cd->rc, bgBrush);
+        DeleteObject(bgBrush);
+
+        HPEN sepPen = CreatePen(PS_SOLID, 1, RGB(45, 49, 60));
+        HGDIOBJ oldPen = SelectObject(cd->hdc, sepPen);
+        MoveToEx(cd->hdc, cd->rc.right - 1, cd->rc.top + 3, nullptr);
+        LineTo(cd->hdc, cd->rc.right - 1, cd->rc.bottom - 3);
+        MoveToEx(cd->hdc, cd->rc.left, cd->rc.bottom - 1, nullptr);
+        LineTo(cd->hdc, cd->rc.right, cd->rc.bottom - 1);
+        SelectObject(cd->hdc, oldPen);
+        DeleteObject(sepPen);
+
+        std::wstring label = text;
+        if (hdi.fmt & HDF_SORTUP) label += L" \u25B4";
+        else if (hdi.fmt & HDF_SORTDOWN) label += L" \u25BE";
+
+        RECT tr = cd->rc;
+        tr.left += 8;
+        tr.right -= 8;
+        int oldBk = SetBkMode(cd->hdc, TRANSPARENT);
+        COLORREF oldClr = SetTextColor(cd->hdc, RGB(240, 243, 250));
+        UINT dtFlags = DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
+                       ((hdi.fmt & HDF_RIGHT) ? DT_RIGHT : DT_LEFT);
+        DrawTextW(cd->hdc, label.c_str(), static_cast<int>(label.size()), &tr, dtFlags);
+        SetTextColor(cd->hdc, oldClr);
+        SetBkMode(cd->hdc, oldBk);
+
+        *out = CDRF_SKIPDEFAULT;
+        return true;
+    }
+    return false;
 }
 
 inline void StyleDarkListView(HWND lv) {

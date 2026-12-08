@@ -123,8 +123,9 @@ bool ShowNativeShellContextMenu(
     const std::wstring& currentDir,
     const std::vector<FinderItem>& selectedItems,
     POINT screenPt,
-    IContextMenu2** activeMenu2,
-    IContextMenu3** activeMenu3);
+    bool* commandInvokedOut = nullptr);
+
+bool TestNativeShellContextMenu(const std::wstring& fullPath);
 
 bool OpenItemDefault(HWND owner, const FinderItem& item);
 bool ShowItemProperties(HWND owner, const std::wstring& fullPath);

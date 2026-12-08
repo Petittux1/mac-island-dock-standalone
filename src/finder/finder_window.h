@@ -252,8 +252,6 @@ private:
     std::mutex m_previewMu;
     AsyncPreviewResult m_pendingPreview;
 
-    IContextMenu2* m_activeMenu2 = nullptr;
-    IContextMenu3* m_activeMenu3 = nullptr;
     DirWatcher m_watcher;
 
     Microsoft::WRL::ComPtr<ID2D1Factory> m_d2dFactory;

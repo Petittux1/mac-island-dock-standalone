@@ -757,23 +757,62 @@ HBITMAP ComposeIconTile(HIMAGELIST sysLargeIcons, int sysIconIdx, int tileSize) 
     return hBmp;
 }
 
+namespace {
+struct CtxMenuHostState {
+    IContextMenu2* cm2 = nullptr;
+    IContextMenu3* cm3 = nullptr;
+};
+
+LRESULT CALLBACK CtxMenuHostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* st = reinterpret_cast<CtxMenuHostState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+        return TRUE;
+    }
+    if (st) {
+        if (st->cm3 && (msg == WM_INITMENUPOPUP || msg == WM_DRAWITEM ||
+                        msg == WM_MEASUREITEM || msg == WM_MENUCHAR)) {
+            LRESULT res = 0;
+            if (SUCCEEDED(st->cm3->HandleMenuMsg2(msg, wParam, lParam, &res))) {
+                return (msg == WM_MENUCHAR) ? res : (msg == WM_INITMENUPOPUP ? 0 : TRUE);
+            }
+        } else if (st->cm2 && (msg == WM_INITMENUPOPUP || msg == WM_DRAWITEM ||
+                               msg == WM_MEASUREITEM)) {
+            if (SUCCEEDED(st->cm2->HandleMenuMsg(msg, wParam, lParam))) {
+                return (msg == WM_INITMENUPOPUP ? 0 : TRUE);
+            }
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+HWND CreateEphemeralCtxHost(HWND owner, CtxMenuHostState* state) {
+    static const PCWSTR kCls = L"MacFinder_CtxHost";
+    static bool s_registered = false;
+    HINSTANCE hInst = GetModuleHandleW(nullptr);
+    if (!s_registered) {
+        WNDCLASSEXW wc{sizeof(wc)};
+        wc.lpfnWndProc = CtxMenuHostWndProc;
+        wc.hInstance = hInst;
+        wc.lpszClassName = kCls;
+        RegisterClassExW(&wc);
+        s_registered = true;
+    }
+    return CreateWindowExW(
+        WS_EX_TOOLWINDOW, kCls, L"", WS_POPUP,
+        0, 0, 1, 1, owner, nullptr, hInst, state);
+}
+}  // namespace
+
 bool ShowNativeShellContextMenu(
     HWND owner,
     const std::wstring& currentDir,
     const std::vector<FinderItem>& selectedItems,
     POINT screenPt,
-    IContextMenu2** activeMenu2,
-    IContextMenu3** activeMenu3) {
+    bool* commandInvokedOut) {
+    if (commandInvokedOut) *commandInvokedOut = false;
     if (!owner || selectedItems.empty()) return false;
-
-    struct MenuPtrResetGuard {
-        IContextMenu2** m2;
-        IContextMenu3** m3;
-        ~MenuPtrResetGuard() {
-            if (m2) *m2 = nullptr;
-            if (m3) *m3 = nullptr;
-        }
-    } guard{activeMenu2, activeMenu3};
 
     ComPtr<IShellFolder> desktop;
     if (FAILED(SHGetDesktopFolder(&desktop)) || !desktop) return false;
@@ -798,7 +837,6 @@ bool ShowNativeShellContextMenu(
             }
         }
     } else {
-        // Canonical Windows shell binding: SHParseDisplayName + SHBindToParent on full paths
         for (const auto& item : selectedItems) {
             if (item.fullPath.empty()) continue;
             UniquePidl abs;
@@ -838,8 +876,7 @@ bool ShowNativeShellContextMenu(
     if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) {
         flags |= CMF_EXTENDEDVERBS;
     }
-    HRESULT qhr = cm->QueryContextMenu(hMenu, 0, 1, 0x7FFF, flags);
-    if (FAILED(qhr)) {
+    if (FAILED(cm->QueryContextMenu(hMenu, 0, 1, 0x7FFF, flags))) {
         DestroyMenu(hMenu);
         return false;
     }
@@ -848,22 +885,25 @@ bool ShowNativeShellContextMenu(
     ComPtr<IContextMenu3> cm3;
     cm.As(&cm2);
     cm.As(&cm3);
-    if (activeMenu2) *activeMenu2 = cm2.Get();
-    if (activeMenu3) *activeMenu3 = cm3.Get();
 
-    SetForegroundWindow(owner);
+    CtxMenuHostState hostState{cm2.Get(), cm3.Get()};
+    HWND ctxHost = CreateEphemeralCtxHost(owner, &hostState);
+    HWND menuTarget = ctxHost ? ctxHost : owner;
+
+    SetForegroundWindow(menuTarget);
     UINT cmd = TrackPopupMenuEx(
         hMenu,
         TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN,
         screenPt.x,
         screenPt.y,
-        owner,
+        menuTarget,
         nullptr);
 
-    if (activeMenu2) *activeMenu2 = nullptr;
-    if (activeMenu3) *activeMenu3 = nullptr;
+    hostState.cm2 = nullptr;
+    hostState.cm3 = nullptr;
 
     if (cmd >= 1 && cmd <= 0x7FFF) {
+        if (commandInvokedOut) *commandInvokedOut = true;
         std::string ansiDir;
         if (IsRealDirectoryPath(currentDir)) {
             int n = WideCharToMultiByte(CP_ACP, 0, currentDir.c_str(), -1, nullptr, 0, nullptr, nullptr);
@@ -888,14 +928,42 @@ bool ShowNativeShellContextMenu(
         cm->InvokeCommand(reinterpret_cast<CMINVOKECOMMANDINFO*>(&ici));
     }
 
+    if (ctxHost) DestroyWindow(ctxHost);
     DestroyMenu(hMenu);
     return true;
+}
+
+bool TestNativeShellContextMenu(const std::wstring& fullPath) {
+    if (fullPath.empty()) return false;
+    UniquePidl abs;
+    if (FAILED(SHParseDisplayName(fullPath.c_str(), nullptr, abs.OutParam(), 0, nullptr)) ||
+        !abs.Valid()) {
+        return false;
+    }
+    ComPtr<IShellFolder> parentFolder;
+    PCUITEMID_CHILD relChild = nullptr;
+    if (FAILED(SHBindToParent(abs.Get(), IID_PPV_ARGS(&parentFolder), &relChild)) ||
+        !parentFolder || !relChild) {
+        return false;
+    }
+    ComPtr<IContextMenu> cm;
+    LPCITEMIDLIST pidls[1] = {relChild};
+    if (FAILED(parentFolder->GetUIObjectOf(nullptr, 1, pidls, IID_IContextMenu, nullptr,
+                                           reinterpret_cast<void**>(cm.GetAddressOf()))) ||
+        !cm) {
+        return false;
+    }
+    HMENU hMenu = CreatePopupMenu();
+    if (!hMenu) return false;
+    HRESULT hr = cm->QueryContextMenu(hMenu, 0, 1, 0x7FFF, CMF_NORMAL | CMF_EXPLORE);
+    DestroyMenu(hMenu);
+    return SUCCEEDED(hr);
 }
 
 bool OpenItemDefault(HWND owner, const FinderItem& item) {
     if (item.isRecycleItem) {
         if (item.fullPath.empty()) return false;
-        return ShowNativeShellContextMenu(owner, kPathRecycleBin, {item}, POINT{0, 0}, nullptr, nullptr);
+        return ShowNativeShellContextMenu(owner, kPathRecycleBin, {item}, POINT{0, 0}, nullptr);
     }
     if (item.fullPath.empty()) return false;
     SHELLEXECUTEINFOW sei{sizeof(sei)};
