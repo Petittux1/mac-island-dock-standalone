@@ -65,6 +65,19 @@ void SendDummyKey() {
     SendInput(2, inputs, sizeof(INPUT));
 }
 
+void SendWinTapRelease(DWORD winVk) {
+    INPUT inputs[3]{};
+    inputs[0].type = INPUT_KEYBOARD;
+    inputs[0].ki.wVk = 0xE8;
+    inputs[1].type = INPUT_KEYBOARD;
+    inputs[1].ki.wVk = 0xE8;
+    inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    inputs[2].type = INPUT_KEYBOARD;
+    inputs[2].ki.wVk = static_cast<WORD>(winVk);
+    inputs[2].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(3, inputs, sizeof(INPUT));
+}
+
 bool IsProcessRunningByName(PCWSTR exeName) {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return false;
@@ -1002,15 +1015,19 @@ LRESULT CALLBACK ShellHost::LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARA
                 if (down) {
                     if (!s_winDown) {
                         s_winDown = true;
-                        s_winCombo = false;
+                        s_winCombo = (ctrlHeld || altHeld || shiftHeld);
                     }
                 } else if (s_winDown) {
                     bool cleanTap = !s_winCombo;
                     s_winDown = false;
                     s_winCombo = false;
                     if (cleanTap) {
-                        SendDummyKey();
+                        // Atomically inject dummy key + Win key-up while Win is already down in Win32k,
+                        // and swallow the raw hardware key-up so Windows never sees a solo Win tap
+                        // and never opens StartMenuExperienceHost, while Win+Arrow/Win+L/etc. still work.
+                        SendWinTapRelease(kb->vkCode);
                         PostMessageW(tray, WM_APP_OPEN_START, 0, 0);
+                        return 1;
                     }
                 }
             } else if (winHeld) {

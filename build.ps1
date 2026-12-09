@@ -106,7 +106,7 @@ if ($Target -eq 'all' -or $Target -eq 'shell') {
     }
 
     $shellObjs = @($coreObj) + (Compile-CppUnits @(
-        'windhawk_shim.cpp', 'standalone_dock.cpp', 'alt_tab.cpp',
+        'windhawk_shim.cpp', 'mac_glass_menu.cpp', 'standalone_dock.cpp', 'alt_tab.cpp',
         'desktop_icons.cpp', 'run_dialog.cpp', 'shell_host.cpp', 'main.cpp'
     ) 'shell_objs')
 

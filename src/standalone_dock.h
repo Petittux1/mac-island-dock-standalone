@@ -48,6 +48,7 @@ class StandaloneDock {
         float targetScale = 1.0f;
         float centerX = 0.0f;
         float drawSize = 44.0f;
+        float slideOffsetX = 0.0f;
     };
 
     struct Settings {
@@ -68,6 +69,8 @@ class StandaloneDock {
         int showDurationMs = 260;
         int hideDurationMs = 220;
         bool fullscreenGuard = true;
+        bool locked = false;
+        bool squircleIcons = true;
     };
 
     void LoadSettings();
@@ -103,6 +106,11 @@ class StandaloneDock {
 
     void OnMouseMove(int x, int y);
     void OnMouseLeave();
+    void OnLButtonDown(int x, int y);
+    void OnLButtonUp(int x, int y);
+    void CancelDrag(bool restoreLayout);
+    void UpdateDragPosition(int x);
+    void CommitDragOrder();
     void OnClick(int x, int y, bool middleButton);
     void OnRightClick(int x, int y);
     int HitTestItem(int x, int y) const;
@@ -123,6 +131,7 @@ class StandaloneDock {
 
     Settings m_cfg{};
     std::vector<DockPin> m_pins;
+    std::vector<std::wstring> m_runningOrder;
     std::vector<DockItem> m_items;
 
     // Animation & hover state
@@ -153,6 +162,17 @@ class StandaloneDock {
     float m_pillTop = 0.0f;
     float m_pillRight = 0.0f;
     float m_pillBottom = 0.0f;
+
+    // Drag-and-drop reordering state
+    bool m_lbuttonDown = false;
+    bool m_dragging = false;
+    int m_dragItemIdx = -1;
+    std::wstring m_dragKey;
+    bool m_dragWasPinned = false;
+    int m_dragPressX = 0;
+    int m_dragPressY = 0;
+    float m_dragCursorDipX = 0.0f;
+    float m_dragGrabOffsetX = 0.0f;
 
     // WinEvent hooks
     HWINEVENTHOOK m_hookObj = nullptr;

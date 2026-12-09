@@ -38,8 +38,8 @@ inline D2D1_COLOR_F D2DColor(uint32_t rgb, float alpha = 1.0f) {
 }
 
 inline D2D1_COLOR_F kCanvasD2D() { return D2DColor(0x14151A, 1.0f); }
-inline D2D1_COLOR_F kGlassTitleTintD2D() { return D2DColor(0x14161D, 0.56f); }
-inline D2D1_COLOR_F kGlassSidebarTintD2D() { return D2DColor(0x161820, 0.48f); }
+inline D2D1_COLOR_F kGlassTitleTintD2D() { return D2DColor(0x0B0D12, 0.74f); }
+inline D2D1_COLOR_F kGlassSidebarTintD2D() { return D2DColor(0x0C0E14, 0.68f); }
 inline D2D1_COLOR_F kSidebarD2D() { return D2DColor(0x181A20, 1.0f); }
 inline D2D1_COLOR_F kTitlebarD2D() { return D2DColor(0x1A1C23, 1.0f); }
 inline D2D1_COLOR_F kSurfaceD2D() { return D2DColor(0x262933, 0.72f); }

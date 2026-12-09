@@ -1,4 +1,5 @@
 #include "desktop_icons.h"
+#include "mac_glass_menu.h"
 #include "windhawk_shim.h"
 
 #include <commoncontrols.h>
@@ -222,6 +223,7 @@ bool DesktopIcons::Attach(HWND parentWallpaperWnd, float dpiScale) {
     m_userDesktop = KnownDirPath(FOLDERID_Desktop);
     m_publicDesktop = KnownDirPath(FOLDERID_PublicDesktop);
     m_iconsHidden = (WhShim_GetSettingInt(L"desktop.hideIcons", 0) != 0);
+    m_snapToGrid = (WhShim_GetSettingInt(L"desktop.snapToGrid", 0) != 0);
 
     LoadSavedPositions();
     CreateFontAndImageList();
@@ -233,7 +235,7 @@ bool DesktopIcons::Attach(HWND parentWallpaperWnd, float dpiScale) {
     int w = std::max(100, static_cast<int>(rc.right - rc.left) - ml - mr);
     int h = std::max(100, static_cast<int>(rc.bottom - rc.top) - mt - mb);
 
-    DWORD style = WS_CHILD | WS_CLIPSIBLINGS | LVS_ICON | LVS_ALIGNLEFT | LVS_EDITLABELS | LVS_SHOWSELALWAYS;
+    DWORD style = WS_CHILD | WS_CLIPSIBLINGS | LVS_ICON | LVS_ALIGNLEFT | LVS_EDITLABELS;
     m_list = CreateWindowExW(
         0, WC_LISTVIEWW, L"", style,
         ml, mt, w, h,
@@ -248,6 +250,7 @@ bool DesktopIcons::Attach(HWND parentWallpaperWnd, float dpiScale) {
     constexpr DWORD kExStyle = LVS_EX_DOUBLEBUFFER | kLvExTransparentBkgnd | kLvExTransparentShadowText;
     ListView_SetExtendedListViewStyleEx(m_list, kExStyle, kExStyle);
     SetWindowTheme(m_list, L"Explorer", nullptr);
+    SendMessageW(m_list, WM_UPDATEUISTATE, MAKEWPARAM(UIS_SET, UISF_HIDEFOCUS), 0);
     ListView_SetBkColor(m_list, CLR_NONE);
     ListView_SetTextBkColor(m_list, CLR_NONE);
     ListView_SetTextColor(m_list, RGB(255, 255, 255));
@@ -355,38 +358,88 @@ void DesktopIcons::PlaceItemsOnGrid() {
 
     int maxCols = std::max(1, listW / m_cellW);
     int rowsPerCol = std::max(1, listH / m_cellH);
+    int padX = static_cast<int>(std::lround(6.0f * m_dpiScale));
+    int padY = static_cast<int>(std::lround(4.0f * m_dpiScale));
+    int maxX = std::max(padX, listW - m_cellW);
+    int maxY = std::max(padY, listH - m_cellH);
 
-    std::set<std::pair<int, int>> occupied;
     std::vector<POINT> finalPos(m_items.size(), POINT{-1, -1});
 
-    for (size_t i = 0; i < m_items.size(); i++) {
-        std::wstring key = m_items[i].isRecycleBin ? L"::recycle_bin::" : ToLower(m_items[i].fullPath);
-        auto it = m_savedPos.find(key);
-        if (it != m_savedPos.end()) {
-            auto cell = PixelToCell(it->second, maxCols, rowsPerCol);
-            if (occupied.find(cell) == occupied.end()) {
-                occupied.insert(cell);
-                finalPos[i] = CellToPixel(cell.first, cell.second);
+    if (!m_snapToGrid) {
+        std::vector<POINT> placed;
+        placed.reserve(m_items.size());
+        for (size_t i = 0; i < m_items.size(); i++) {
+            std::wstring key = m_items[i].isRecycleBin ? L"::recycle_bin::" : ToLower(m_items[i].fullPath);
+            auto it = m_savedPos.find(key);
+            if (it != m_savedPos.end()) {
+                POINT p{std::clamp<int>(it->second.x, padX, maxX),
+                        std::clamp<int>(it->second.y, padY, maxY)};
+                finalPos[i] = p;
+                placed.push_back(p);
             }
         }
-    }
 
-    int col = 0, row = 0;
-    for (size_t i = 0; i < m_items.size(); i++) {
-        if (finalPos[i].x >= 0) continue;
-        while (occupied.find({col, row}) != occupied.end()) {
-            row++;
-            if (row >= rowsPerCol) {
-                row = 0;
-                col++;
+        auto overlapsPlaced = [&](POINT cand) {
+            int minDx = (m_cellW * 7) / 10;
+            int minDy = (m_cellH * 7) / 10;
+            for (const POINT& p : placed) {
+                if (std::abs(cand.x - p.x) < minDx && std::abs(cand.y - p.y) < minDy) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        int col = 0, row = 0;
+        for (size_t i = 0; i < m_items.size(); i++) {
+            if (finalPos[i].x >= 0) continue;
+            POINT cand = CellToPixel(col, row);
+            while (overlapsPlaced(cand)) {
+                row++;
+                if (row >= rowsPerCol) {
+                    row = 0;
+                    col++;
+                }
+                cand = CellToPixel(col, row);
+            }
+            cand.x = std::clamp<int>(cand.x, padX, maxX);
+            cand.y = std::clamp<int>(cand.y, padY, maxY);
+            finalPos[i] = cand;
+            placed.push_back(cand);
+        }
+    } else {
+        std::set<std::pair<int, int>> occupied;
+        for (size_t i = 0; i < m_items.size(); i++) {
+            std::wstring key = m_items[i].isRecycleBin ? L"::recycle_bin::" : ToLower(m_items[i].fullPath);
+            auto it = m_savedPos.find(key);
+            if (it != m_savedPos.end()) {
+                auto cell = PixelToCell(it->second, maxCols, rowsPerCol);
+                if (occupied.find(cell) == occupied.end()) {
+                    occupied.insert(cell);
+                    finalPos[i] = CellToPixel(cell.first, cell.second);
+                }
             }
         }
-        occupied.insert({col, row});
-        finalPos[i] = CellToPixel(col, row);
+
+        int col = 0, row = 0;
+        for (size_t i = 0; i < m_items.size(); i++) {
+            if (finalPos[i].x >= 0) continue;
+            while (occupied.find({col, row}) != occupied.end()) {
+                row++;
+                if (row >= rowsPerCol) {
+                    row = 0;
+                    col++;
+                }
+            }
+            occupied.insert({col, row});
+            finalPos[i] = CellToPixel(col, row);
+        }
     }
 
     for (size_t i = 0; i < m_items.size(); i++) {
         ListView_SetItemPosition32(m_list, static_cast<int>(i), finalPos[i].x, finalPos[i].y);
+        std::wstring key = m_items[i].isRecycleBin ? L"::recycle_bin::" : ToLower(m_items[i].fullPath);
+        m_savedPos[key] = finalPos[i];
     }
 }
 
@@ -737,13 +790,11 @@ void DesktopIcons::CopyPathToClipboard(const std::vector<int>& indices) {
 }
 
 void DesktopIcons::ShowRecycleBinMenu(POINT screenPt) {
-    HMENU menu = CreatePopupMenu();
-    if (!menu) return;
-    AppendMenuW(menu, MF_STRING, 1, L"Ouvrir la Corbeille");
-    AppendMenuW(menu, MF_STRING, 2, L"Vider la Corbeille");
-    SetMenuDefaultItem(menu, 1, FALSE);
-    int cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, screenPt.x, screenPt.y, m_parent, nullptr);
-    DestroyMenu(menu);
+    std::vector<macui::GlassMenuItem> items;
+    items.push_back({1, L"Ouvrir la Corbeille", L"", false, true, false, true, false});
+    items.push_back({2, L"Vider la Corbeille", L"", false, true, false, false, true});
+
+    int cmd = macui::ShowMacGlassMenu(m_parent, screenPt, items);
     if (cmd == 1) {
         LaunchFinderOrExplorer(m_parent, L"shell:RecycleBinFolder");
     } else if (cmd == 2) {
@@ -758,9 +809,6 @@ void DesktopIcons::ShowItemContextMenu(const std::vector<int>& indices, POINT sc
         ShowRecycleBinMenu(screenPt);
         return;
     }
-
-    HMENU menu = CreatePopupMenu();
-    if (!menu) return;
 
     enum Cmd {
         kCmdOpen = 1,
@@ -777,30 +825,29 @@ void DesktopIcons::ShowItemContextMenu(const std::vector<int>& indices, POINT sc
     bool single = (indices.size() == 1);
     const DesktopItem& lead = m_items[indices[0]];
 
-    AppendMenuW(menu, MF_STRING, kCmdOpen, L"Ouvrir");
-    SetMenuDefaultItem(menu, kCmdOpen, FALSE);
+    std::vector<macui::GlassMenuItem> items;
+    items.push_back({kCmdOpen, L"Ouvrir", L"", false, true, false, true, false});
     if (single && IsExecutableItem(lead)) {
-        AppendMenuW(menu, MF_STRING, kCmdAdmin, L"Ex\u00e9cuter en tant qu'administrateur");
+        items.push_back({kCmdAdmin, L"Ex\u00e9cuter en tant qu'administrateur"});
     }
     if (single && !lead.isRecycleBin) {
-        AppendMenuW(menu, MF_STRING, kCmdOpenLocation, L"Ouvrir l'emplacement du fichier");
+        items.push_back({kCmdOpenLocation, L"Ouvrir l'emplacement du fichier"});
     }
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kCmdCut, L"Couper\tCtrl+X");
-    AppendMenuW(menu, MF_STRING, kCmdCopy, L"Copier\tCtrl+C");
-    AppendMenuW(menu, MF_STRING, kCmdCopyPath, L"Copier en tant que chemin");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    items.push_back({0, L"", L"", true});
+    items.push_back({kCmdCut, L"Couper", L"Ctrl+X"});
+    items.push_back({kCmdCopy, L"Copier", L"Ctrl+C"});
+    items.push_back({kCmdCopyPath, L"Copier en tant que chemin"});
+    items.push_back({0, L"", L"", true});
     if (single && !lead.isRecycleBin) {
-        AppendMenuW(menu, MF_STRING, kCmdRename, L"Renommer\tF2");
+        items.push_back({kCmdRename, L"Renommer", L"F2"});
     }
-    AppendMenuW(menu, MF_STRING, kCmdDelete, L"Supprimer\tSuppr");
+    items.push_back({kCmdDelete, L"Supprimer", L"Suppr", false, true, false, false, true});
     if (single && !lead.isRecycleBin) {
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, kCmdProperties, L"Propri\u00e9t\u00e9s");
+        items.push_back({0, L"", L"", true});
+        items.push_back({kCmdProperties, L"Propri\u00e9t\u00e9s"});
     }
 
-    int cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, screenPt.x, screenPt.y, m_parent, nullptr);
-    DestroyMenu(menu);
+    int cmd = macui::ShowMacGlassMenu(m_parent, screenPt, items);
 
     bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
     switch (cmd) {
@@ -878,45 +925,68 @@ void DesktopIcons::ToggleIconsVisible() {
     }
 }
 
+void DesktopIcons::ToggleSnapToGrid() {
+    m_snapToGrid = !m_snapToGrid;
+    WhShim_SetSettingInt(L"desktop.snapToGrid", m_snapToGrid ? 1 : 0);
+    if (m_snapToGrid) {
+        if (m_list && !m_items.empty() &&
+            ListView_GetItemCount(m_list) == static_cast<int>(m_items.size())) {
+            for (size_t i = 0; i < m_items.size(); i++) {
+                POINT pt{};
+                if (ListView_GetItemPosition(m_list, static_cast<int>(i), &pt)) {
+                    std::wstring key = m_items[i].isRecycleBin ? L"::recycle_bin::" : ToLower(m_items[i].fullPath);
+                    m_savedPos[key] = pt;
+                }
+            }
+        }
+        PlaceItemsOnGrid();
+        SavePositions();
+        if (m_list) {
+            RedrawWindow(m_list, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
+        }
+    }
+}
+
 void DesktopIcons::ResetIconLayout() {
     m_savedPos.clear();
     DeleteFileW(PositionsFilePath().c_str());
     PlaceItemsOnGrid();
     SavePositions();
-    if (m_list) InvalidateRect(m_list, nullptr, TRUE);
+    if (m_list) {
+        RedrawWindow(m_list, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
+    }
 }
 
 void DesktopIcons::ShowBackgroundMenu(POINT screenPt) {
-    HMENU menu = CreatePopupMenu();
-    if (!menu) return;
-
     enum Cmd {
         kCmdRefresh = 1,
         kCmdPaste = 2,
         kCmdNewFolder = 3,
         kCmdNewText = 4,
         kCmdToggleIcons = 5,
+        kCmdToggleSnap = 10,
         kCmdResetGrid = 6,
         kCmdOpenDesktopFolder = 7,
         kCmdDisplaySettings = 8,
         kCmdPersonalize = 9,
     };
 
-    AppendMenuW(menu, MF_STRING, kCmdRefresh, L"Actualiser\tF5");
-    AppendMenuW(menu, MF_STRING | (ClipboardHasFiles() ? 0 : MF_GRAYED), kCmdPaste, L"Coller\tCtrl+V");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kCmdNewFolder, L"Nouveau dossier");
-    AppendMenuW(menu, MF_STRING, kCmdNewText, L"Nouveau document texte");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING | (m_iconsHidden ? 0 : MF_CHECKED), kCmdToggleIcons, L"Afficher les ic\u00f4nes du bureau");
-    AppendMenuW(menu, MF_STRING, kCmdResetGrid, L"R\u00e9organiser les ic\u00f4nes automatiquement");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kCmdOpenDesktopFolder, L"Ouvrir le dossier Bureau");
-    AppendMenuW(menu, MF_STRING, kCmdDisplaySettings, L"Param\u00e8tres d'affichage");
-    AppendMenuW(menu, MF_STRING, kCmdPersonalize, L"Personnaliser");
+    std::vector<macui::GlassMenuItem> items;
+    items.push_back({kCmdRefresh, L"Actualiser", L"F5"});
+    items.push_back({kCmdPaste, L"Coller", L"Ctrl+V", false, ClipboardHasFiles()});
+    items.push_back({0, L"", L"", true});
+    items.push_back({kCmdNewFolder, L"Nouveau dossier"});
+    items.push_back({kCmdNewText, L"Nouveau document texte"});
+    items.push_back({0, L"", L"", true});
+    items.push_back({kCmdToggleIcons, L"Afficher les ic\u00f4nes du bureau", L"", false, true, !m_iconsHidden});
+    items.push_back({kCmdToggleSnap, L"Aligner sur la grille", L"", false, true, m_snapToGrid});
+    items.push_back({kCmdResetGrid, L"R\u00e9organiser les ic\u00f4nes automatiquement"});
+    items.push_back({0, L"", L"", true});
+    items.push_back({kCmdOpenDesktopFolder, L"Ouvrir le dossier Bureau"});
+    items.push_back({kCmdDisplaySettings, L"Param\u00e8tres d'affichage"});
+    items.push_back({kCmdPersonalize, L"Personnaliser"});
 
-    int cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, screenPt.x, screenPt.y, m_parent, nullptr);
-    DestroyMenu(menu);
+    int cmd = macui::ShowMacGlassMenu(m_parent, screenPt, items);
 
     switch (cmd) {
         case kCmdRefresh:
@@ -933,6 +1003,9 @@ void DesktopIcons::ShowBackgroundMenu(POINT screenPt) {
             break;
         case kCmdToggleIcons:
             ToggleIconsVisible();
+            break;
+        case kCmdToggleSnap:
+            ToggleSnapToGrid();
             break;
         case kCmdResetGrid:
             ResetIconLayout();
@@ -1055,56 +1128,74 @@ void DesktopIcons::FinishDrag(bool cancel) {
     GetClientRect(m_list, &rc);
     int listW = std::max(m_cellW, static_cast<int>(rc.right - rc.left));
     int listH = std::max(m_cellH, static_cast<int>(rc.bottom - rc.top));
-    int maxCols = std::max(1, listW / m_cellW);
-    int maxRows = std::max(1, listH / m_cellH);
-
-    std::set<int> dragSet(m_dragIndices.begin(), m_dragIndices.end());
-    std::set<std::pair<int, int>> occupied;
-    for (size_t i = 0; i < m_items.size(); i++) {
-        if (dragSet.count(static_cast<int>(i))) continue;
-        POINT pt{};
-        if (ListView_GetItemPosition(m_list, static_cast<int>(i), &pt)) {
-            occupied.insert(PixelToCell(pt, maxCols, maxRows));
-        }
-    }
+    int padX = static_cast<int>(std::lround(6.0f * m_dpiScale));
+    int padY = static_cast<int>(std::lround(4.0f * m_dpiScale));
+    int maxX = std::max(padX, listW - m_cellW);
+    int maxY = std::max(padY, listH - m_cellH);
 
     int dx = dropPt.x - m_dragStartClient.x;
     int dy = dropPt.y - m_dragStartClient.y;
 
-    for (int i : m_dragIndices) {
-        if (i < 0 || i >= static_cast<int>(m_items.size())) continue;
-        POINT orig{};
-        if (!ListView_GetItemPosition(m_list, i, &orig)) continue;
-        auto wanted = PixelToCell(POINT{orig.x + dx, orig.y + dy}, maxCols, maxRows);
+    if (!m_snapToGrid) {
+        for (int i : m_dragIndices) {
+            if (i < 0 || i >= static_cast<int>(m_items.size())) continue;
+            POINT orig{};
+            if (!ListView_GetItemPosition(m_list, i, &orig)) continue;
+            int nx = std::clamp<int>(orig.x + dx, padX, maxX);
+            int ny = std::clamp<int>(orig.y + dy, padY, maxY);
+            ListView_SetItemPosition32(m_list, i, nx, ny);
+            std::wstring key = m_items[i].isRecycleBin ? L"::recycle_bin::" : ToLower(m_items[i].fullPath);
+            m_savedPos[key] = POINT{nx, ny};
+        }
+    } else {
+        int maxCols = std::max(1, listW / m_cellW);
+        int maxRows = std::max(1, listH / m_cellH);
 
-        std::pair<int, int> chosen = wanted;
-        if (occupied.count(chosen)) {
-            bool found = false;
-            int maxRadius = std::max(maxCols, maxRows);
-            for (int r = 1; r <= maxRadius && !found; r++) {
-                int bestDist = 1'000'000;
-                for (int dc = -r; dc <= r; dc++) {
-                    for (int dr = -r; dr <= r; dr++) {
-                        int nc = wanted.first + dc;
-                        int nr = wanted.second + dr;
-                        if (nc < 0 || nr < 0 || nc >= maxCols || nr >= maxRows) continue;
-                        if (!occupied.count({nc, nr})) {
-                            int dist2 = dc * dc + dr * dr;
-                            if (dist2 < bestDist) {
-                                bestDist = dist2;
-                                chosen = {nc, nr};
-                                found = true;
+        std::set<int> dragSet(m_dragIndices.begin(), m_dragIndices.end());
+        std::set<std::pair<int, int>> occupied;
+        for (size_t i = 0; i < m_items.size(); i++) {
+            if (dragSet.count(static_cast<int>(i))) continue;
+            POINT pt{};
+            if (ListView_GetItemPosition(m_list, static_cast<int>(i), &pt)) {
+                occupied.insert(PixelToCell(pt, maxCols, maxRows));
+            }
+        }
+
+        for (int i : m_dragIndices) {
+            if (i < 0 || i >= static_cast<int>(m_items.size())) continue;
+            POINT orig{};
+            if (!ListView_GetItemPosition(m_list, i, &orig)) continue;
+            auto wanted = PixelToCell(POINT{orig.x + dx, orig.y + dy}, maxCols, maxRows);
+
+            std::pair<int, int> chosen = wanted;
+            if (occupied.count(chosen)) {
+                bool found = false;
+                int maxRadius = std::max(maxCols, maxRows);
+                for (int r = 1; r <= maxRadius && !found; r++) {
+                    int bestDist = 1'000'000;
+                    for (int dc = -r; dc <= r; dc++) {
+                        for (int dr = -r; dr <= r; dr++) {
+                            int nc = wanted.first + dc;
+                            int nr = wanted.second + dr;
+                            if (nc < 0 || nr < 0 || nc >= maxCols || nr >= maxRows) continue;
+                            if (!occupied.count({nc, nr})) {
+                                int dist2 = dc * dc + dr * dr;
+                                if (dist2 < bestDist) {
+                                    bestDist = dist2;
+                                    chosen = {nc, nr};
+                                    found = true;
+                                }
                             }
                         }
                     }
                 }
             }
+            occupied.insert(chosen);
+            POINT destPx = CellToPixel(chosen.first, chosen.second);
+            ListView_SetItemPosition32(m_list, i, destPx.x, destPx.y);
+            std::wstring key = m_items[i].isRecycleBin ? L"::recycle_bin::" : ToLower(m_items[i].fullPath);
+            m_savedPos[key] = destPx;
         }
-        occupied.insert(chosen);
-        POINT destPx = CellToPixel(chosen.first, chosen.second);
-        ListView_SetItemPosition32(m_list, i, destPx.x, destPx.y);
-        std::wstring key = m_items[i].isRecycleBin ? L"::recycle_bin::" : ToLower(m_items[i].fullPath);
-        m_savedPos[key] = destPx;
     }
 
     m_dragIndices.clear();
@@ -1196,11 +1287,53 @@ bool DesktopIcons::HandleParentMessage(HWND hWnd, UINT msg, WPARAM wParam, LPARA
         }
 
         case WM_CONTEXTMENU: {
+            HWND srcWnd = reinterpret_cast<HWND>(wParam);
+            if (m_contextMenuOpen) {
+                if (outResult) *outResult = 0;
+                return true;
+            }
+            if (srcWnd == m_list) {
+                if (lParam != static_cast<LPARAM>(-1)) {
+                    // Mouse right-click already handled by NM_RCLICK; suppress bubbled WM_CONTEXTMENU.
+                    if (outResult) *outResult = 0;
+                    return true;
+                }
+                std::vector<int> sel;
+                int idx = -1;
+                while ((idx = ListView_GetNextItem(m_list, idx, LVNI_SELECTED)) != -1) {
+                    sel.push_back(idx);
+                }
+                POINT pt{};
+                if (!sel.empty() && ListView_GetItemPosition(m_list, sel[0], &pt)) {
+                    pt.x += m_cellW / 2;
+                    pt.y += m_cellH / 2;
+                    ClientToScreen(m_list, &pt);
+                } else {
+                    GetCursorPos(&pt);
+                }
+                m_contextMenuOpen = true;
+                if (!sel.empty()) {
+                    ShowItemContextMenu(sel, pt);
+                } else {
+                    ShowBackgroundMenu(pt);
+                }
+                m_contextMenuOpen = false;
+                m_lastRClickTick = GetTickCount64();
+                if (outResult) *outResult = 0;
+                return true;
+            }
+            if ((GetTickCount64() - m_lastRClickTick) < 350) {
+                if (outResult) *outResult = 0;
+                return true;
+            }
             POINT pt{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
             if (pt.x == -1 && pt.y == -1) {
                 GetCursorPos(&pt);
             }
+            m_contextMenuOpen = true;
             ShowBackgroundMenu(pt);
+            m_contextMenuOpen = false;
+            m_lastRClickTick = GetTickCount64();
             if (outResult) *outResult = 0;
             return true;
         }
@@ -1210,8 +1343,39 @@ bool DesktopIcons::HandleParentMessage(HWND hWnd, UINT msg, WPARAM wParam, LPARA
             if (!nm || nm->hwndFrom != m_list) return false;
 
             switch (nm->code) {
+                case NM_CLICK: {
+                    auto* act = reinterpret_cast<NMITEMACTIVATE*>(lParam);
+                    if (!act || act->iItem < 0) {
+                        ListView_SetItemState(m_list, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+                        SendMessageW(m_list, WM_UPDATEUISTATE, MAKEWPARAM(UIS_SET, UISF_HIDEFOCUS), 0);
+                        InvalidateRect(m_list, nullptr, FALSE);
+                    }
+                    if (outResult) *outResult = 0;
+                    return true;
+                }
+
+                case LVN_ITEMCHANGED: {
+                    auto* nmlv = reinterpret_cast<NMLISTVIEW*>(lParam);
+                    if (nmlv && (nmlv->uChanged & LVIF_STATE) &&
+                        (nmlv->uOldState & LVIS_SELECTED) && !(nmlv->uNewState & LVIS_SELECTED) &&
+                        ListView_GetSelectedCount(m_list) == 0) {
+                        ListView_SetItemState(m_list, -1, 0, LVIS_FOCUSED);
+                        InvalidateRect(m_list, nullptr, FALSE);
+                    }
+                    return false;
+                }
+
+                case NM_KILLFOCUS: {
+                    if (!m_contextMenuOpen && !ListView_GetEditControl(m_list)) {
+                        ListView_SetItemState(m_list, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+                        InvalidateRect(m_list, nullptr, FALSE);
+                    }
+                    return false;
+                }
+
                 case NM_DBLCLK:
                     OpenSelectedItems();
+                    ListView_SetItemState(m_list, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
                     if (outResult) *outResult = 0;
                     return true;
 
@@ -1227,6 +1391,10 @@ bool DesktopIcons::HandleParentMessage(HWND hWnd, UINT msg, WPARAM wParam, LPARA
                     return false;
 
                 case NM_RCLICK: {
+                    if (m_contextMenuOpen) {
+                        if (outResult) *outResult = 1;
+                        return true;
+                    }
                     POINT pt{};
                     GetCursorPos(&pt);
                     POINT clientPt = pt;
@@ -1244,13 +1412,18 @@ bool DesktopIcons::HandleParentMessage(HWND hWnd, UINT msg, WPARAM wParam, LPARA
                         while ((idx = ListView_GetNextItem(m_list, idx, LVNI_SELECTED)) != -1) {
                             sel.push_back(idx);
                         }
+                    } else {
+                        ListView_SetItemState(m_list, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
                     }
+                    m_contextMenuOpen = true;
                     if (!sel.empty()) {
                         ShowItemContextMenu(sel, pt);
                     } else {
                         ShowBackgroundMenu(pt);
                     }
-                    if (outResult) *outResult = 0;
+                    m_contextMenuOpen = false;
+                    m_lastRClickTick = GetTickCount64();
+                    if (outResult) *outResult = 1;
                     return true;
                 }
 

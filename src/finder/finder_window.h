@@ -151,6 +151,8 @@ private:
     void SelectItemByName(const std::wstring& name);
 
     // Async icons, grid thumbnails & preview panel
+    void ApplyDetailsZoom();
+    int GetOrAddDetailsIconTile(int sysIconIdx);
     void EnsureGridImageList();
     int GetOrAddGridIconTile(int sysIconIdx);
     void StartAsyncItemMediaWorker();
@@ -188,6 +190,8 @@ private:
     HWND m_addressEdit = nullptr;
     HWND m_searchEdit = nullptr;
     HFONT m_editFont = nullptr;
+    HFONT m_listFont = nullptr;
+    HFONT m_headerFont = nullptr;
     HBRUSH m_editBgBrush = nullptr;
     HBRUSH m_canvasBrush = nullptr;
     WNDPROC m_origAddrProc = nullptr;
@@ -195,6 +199,10 @@ private:
 
     IImageList* m_sysSmallIcons = nullptr;
     IImageList* m_sysLargeIcons = nullptr;
+    HIMAGELIST m_detailsImageList = nullptr;
+    int m_detailsIconPx = 0;
+    int m_detailsZoomIdx = 0;  // index into kDetailsZoomLevels (16 DIP default)
+    std::unordered_map<int, int> m_detailsIconMap;
     HIMAGELIST m_gridImageList = nullptr;
     int m_gridTilePx = 0;
     int m_gridZoomIdx = 2;  // index into kGridZoomDips (96 DIP default)

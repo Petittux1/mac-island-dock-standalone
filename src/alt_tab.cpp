@@ -1,14 +1,83 @@
 #include "alt_tab.h"
 
+#include <d2d1.h>
+#include <dwrite.h>
 #include <shellapi.h>
+#include <wincodec.h>
+#include <wrl/client.h>
 #include <algorithm>
 #include <cmath>
 
+using Microsoft::WRL::ComPtr;
+
 namespace {
 
+struct AltTabGfx {
+    ComPtr<ID2D1Factory> d2d;
+    ComPtr<IDWriteFactory> dwrite;
+    ComPtr<IWICImagingFactory> wic;
+    ComPtr<IDWriteTextFormat> titleFmt;
+    ComPtr<IDWriteInlineObject> ellipsis;
+
+    bool Ensure() {
+        if (!d2d) {
+            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d.GetAddressOf());
+        }
+        if (!dwrite) {
+            DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                reinterpret_cast<IUnknown**>(dwrite.GetAddressOf()));
+        }
+        if (!wic) {
+            CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                             IID_PPV_ARGS(&wic));
+        }
+        if (!d2d || !dwrite || !wic) return false;
+
+        if (!titleFmt) {
+            dwrite->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_MEDIUM,
+                                     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                     12.5f, L"", &titleFmt);
+            if (titleFmt) {
+                titleFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                titleFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                titleFmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                if (!ellipsis) {
+                    dwrite->CreateEllipsisTrimmingSign(titleFmt.Get(), &ellipsis);
+                }
+                if (ellipsis) {
+                    DWRITE_TRIMMING tr{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+                    titleFmt->SetTrimming(&tr, ellipsis.Get());
+                }
+            }
+        }
+        return titleFmt != nullptr;
+    }
+};
+
+AltTabGfx& GetAltTabGfx() {
+    static AltTabGfx gfx;
+    return gfx;
+}
+
+ComPtr<ID2D1Bitmap> CreateD2DBitmapFromHicon(ID2D1RenderTarget* rt, IWICImagingFactory* wic, HICON hIcon) {
+    if (!rt || !wic || !hIcon) return nullptr;
+    ComPtr<IWICBitmap> wicBmp;
+    if (FAILED(wic->CreateBitmapFromHICON(hIcon, &wicBmp)) || !wicBmp) return nullptr;
+    ComPtr<IWICFormatConverter> conv;
+    if (FAILED(wic->CreateFormatConverter(&conv)) || !conv) return nullptr;
+    if (FAILED(conv->Initialize(wicBmp.Get(), GUID_WICPixelFormat32bppPBGRA,
+                                WICBitmapDitherTypeNone, nullptr, 0.0,
+                                WICBitmapPaletteTypeMedianCut))) {
+        return nullptr;
+    }
+    ComPtr<ID2D1Bitmap> bmp;
+    if (FAILED(rt->CreateBitmapFromWicBitmap(conv.Get(), nullptr, &bmp))) {
+        return nullptr;
+    }
+    return bmp;
+}
+
 constexpr UINT_PTR kAltTabClipTimerId = 1;
-constexpr DWORD kDwmapiWindowCornerPref = 33;  // DWMWA_WINDOW_CORNER_PREFERENCE
-constexpr DWORD kDwmwcpRound = 2;
 
 std::wstring GetExePathByPid(DWORD pid) {
     if (!pid) return {};
@@ -97,6 +166,7 @@ int AltTabSwitcher::Sc(int dip) const {
 
 bool AltTabSwitcher::Init(std::atomic<bool>* switchingFlag) {
     m_switchingFlag = switchingFlag;
+    macui::EnableMacDarkModeForApp();
     HINSTANCE hInst = GetModuleHandleW(nullptr);
     WNDCLASSEXW wc{sizeof(wc)};
     wc.lpfnWndProc = WndProc;
@@ -107,21 +177,21 @@ bool AltTabSwitcher::Init(std::atomic<bool>* switchingFlag) {
 
     m_hwnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-        L"MacIslandDock_AltTab", L"", WS_POPUP,
+        L"MacIslandDock_AltTab", L"", WS_POPUP | WS_THICKFRAME | WS_CLIPCHILDREN,
         0, 0, 100, 100, nullptr, nullptr, hInst, this);
     if (!m_hwnd) return false;
 
-    DWORD corner = kDwmwcpRound;
-    DwmSetWindowAttribute(m_hwnd, kDwmapiWindowCornerPref, &corner, sizeof(corner));
+    macui::ApplyMacLiquidGlassBackdrop(m_hwnd, MARGINS{-1, -1, -1, -1});
+    COLORREF rim = RGB(78, 84, 98);
+    DwmSetWindowAttribute(m_hwnd, static_cast<DWMWINDOWATTRIBUTE>(34), &rim, sizeof(rim));
+    SetWindowPos(m_hwnd, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     return true;
 }
 
 void AltTabSwitcher::Shutdown() {
     Commit(true);
-    if (m_font) {
-        DeleteObject(m_font);
-        m_font = nullptr;
-    }
+    m_surface.Release();
     if (m_hwnd) {
         DestroyWindow(m_hwnd);
         m_hwnd = nullptr;
@@ -198,14 +268,6 @@ void AltTabSwitcher::LayoutAndRegister() {
     UINT dpi = GetDpiForWindow(m_hwnd);
     m_dpiScale = dpi ? dpi / 96.0f : 1.0f;
 
-    if (m_font) {
-        DeleteObject(m_font);
-        m_font = nullptr;
-    }
-    m_font = CreateFontW(-Sc(13), 0, 0, 0, FW_MEDIUM, FALSE, FALSE, FALSE,
-                         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                         CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-
     int monW = mi.rcMonitor.right - mi.rcMonitor.left;
     int monH = mi.rcMonitor.bottom - mi.rcMonitor.top;
     int pad = Sc(16);
@@ -254,13 +316,14 @@ void AltTabSwitcher::LayoutAndRegister() {
         }
     }
 
-    HRGN rgn = CreateRoundRectRgn(0, 0, m_winW + 1, m_winH + 1, Sc(16), Sc(16));
-    SetWindowRgn(m_hwnd, rgn, TRUE);
-
     // Temporarily clear WS_EX_NOACTIVATE so fullscreen games release ClipCursor on SetForegroundWindow
     LONG_PTR ex = GetWindowLongPtrW(m_hwnd, GWL_EXSTYLE);
     SetWindowLongPtrW(m_hwnd, GWL_EXSTYLE, ex & ~WS_EX_NOACTIVATE);
-    SetWindowPos(m_hwnd, HWND_TOPMOST, winX, winY, m_winW, m_winH, SWP_SHOWWINDOW);
+    macui::ApplyMacLiquidGlassBackdrop(m_hwnd, MARGINS{-1, -1, -1, -1});
+    COLORREF rim = RGB(78, 84, 98);
+    DwmSetWindowAttribute(m_hwnd, static_cast<DWMWINDOWATTRIBUTE>(34), &rim, sizeof(rim));
+    SetWindowPos(m_hwnd, HWND_TOPMOST, winX, winY, m_winW, m_winH,
+                 SWP_FRAMECHANGED | SWP_SHOWWINDOW);
     SetForegroundWindow(m_hwnd);
     ClipCursor(nullptr);
 
@@ -334,6 +397,7 @@ void AltTabSwitcher::Commit(bool cancel) {
         LONG_PTR ex = GetWindowLongPtrW(m_hwnd, GWL_EXSTYLE);
         SetWindowLongPtrW(m_hwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE);
     }
+    m_surface.Release();
     ClearEntries();
 
     if (target && IsWindow(target)) {
@@ -380,79 +444,112 @@ int AltTabSwitcher::HitTestCard(int x, int y) const {
 
 void AltTabSwitcher::Paint(HDC hdc) {
     if (m_winW <= 0 || m_winH <= 0) return;
+    auto& gfx = GetAltTabGfx();
+    if (!gfx.Ensure()) return;
 
-    HDC mem = CreateCompatibleDC(hdc);
-    HBITMAP bmp = CreateCompatibleBitmap(hdc, m_winW, m_winH);
-    HGDIOBJ oldBmp = SelectObject(mem, bmp);
+    ID2D1DCRenderTarget* rt = m_surface.Begin(gfx.d2d.Get(), m_winW, m_winH, m_dpiScale);
+    if (!rt) return;
 
-    RECT bgRc{0, 0, m_winW, m_winH};
-    HBRUSH panelBr = CreateSolidBrush(RGB(22, 24, 30));
-    FillRect(mem, &bgRc, panelBr);
-    DeleteObject(panelBr);
+    const float dipW = macui::PxToDip(m_winW, m_dpiScale);
+    const float dipH = macui::PxToDip(m_winH, m_dpiScale);
+    const float titleH = 30.0f;
+    const float smallIcon = 16.0f;
+    const float bigIcon = 44.0f;
 
-    SetBkMode(mem, TRANSPARENT);
-    HGDIOBJ oldFont = m_font ? SelectObject(mem, m_font) : nullptr;
+    ComPtr<ID2D1SolidColorBrush> brush;
+    if (SUCCEEDED(rt->CreateSolidColorBrush(macui::D2DColor(0x0B0D13, 0.52f), &brush)) && brush) {
+        // Dark smoky Liquid Glass tint over Win11 Acrylic blur
+        rt->FillRectangle(D2D1::RectF(0.0f, 0.0f, dipW, dipH), brush.Get());
 
-    HBRUSH cardBr = CreateSolidBrush(RGB(34, 37, 46));
-    HBRUSH selCardBr = CreateSolidBrush(RGB(44, 52, 70));
-    HPEN normPen = CreatePen(PS_SOLID, 1, RGB(60, 64, 78));
-    HPEN selPen = CreatePen(PS_SOLID, std::max(2, Sc(2)), RGB(88, 166, 255));
-    HBRUSH closeBr = CreateSolidBrush(RGB(68, 72, 86));
-
-    int titleH = Sc(30);
-    int smallIcon = Sc(16);
-    int bigIcon = Sc(44);
-    int rad = Sc(10);
-
-    for (size_t i = 0; i < m_entries.size(); i++) {
-        const auto& e = m_entries[i];
-        bool isSel = (i == m_sel);
-        HGDIOBJ oldBr = SelectObject(mem, isSel ? selCardBr : cardBr);
-        HGDIOBJ oldPen = SelectObject(mem, isSel ? selPen : normPen);
-        RoundRect(mem, e.cardRc.left, e.cardRc.top, e.cardRc.right, e.cardRc.bottom, rad, rad);
-        SelectObject(mem, oldBr);
-        SelectObject(mem, oldPen);
-
-        if (e.icon) {
-            DrawIconEx(mem, e.cardRc.left + Sc(8), e.cardRc.top + (titleH - smallIcon) / 2,
-                       e.icon, smallIcon, smallIcon, 0, nullptr, DI_NORMAL);
+        // Soft top Liquid Glass specular sheen
+        D2D1_GRADIENT_STOP stops[2] = {
+            {0.0f, macui::D2DColor(0xFFFFFF, 0.05f)},
+            {1.0f, macui::D2DColor(0xFFFFFF, 0.0f)},
+        };
+        ComPtr<ID2D1GradientStopCollection> stopCol;
+        if (SUCCEEDED(rt->CreateGradientStopCollection(stops, 2, &stopCol)) && stopCol) {
+            ComPtr<ID2D1LinearGradientBrush> sheen;
+            if (SUCCEEDED(rt->CreateLinearGradientBrush(
+                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(0.0f, 0.0f),
+                                                        D2D1::Point2F(0.0f, 44.0f)),
+                    stopCol.Get(), &sheen)) && sheen) {
+                rt->FillRectangle(D2D1::RectF(0.0f, 0.0f, dipW, std::min(dipH, 44.0f)), sheen.Get());
+            }
         }
 
-        RECT closeRc = CloseButtonRect(e.cardRc);
-        RECT textRc{e.cardRc.left + Sc(30), e.cardRc.top + Sc(2),
-                    closeRc.left - Sc(4), e.cardRc.top + titleH};
-        SetTextColor(mem, isSel ? RGB(248, 250, 255) : RGB(214, 219, 230));
-        DrawTextW(mem, e.title.c_str(), -1, &textRc,
-                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        // Subtle 1 DIP top inner specular hairline
+        brush->SetColor(macui::D2DColor(0xFFFFFF, 0.13f));
+        rt->FillRectangle(D2D1::RectF(0.0f, 0.0f, dipW, 1.0f), brush.Get());
 
-        if (isSel) {
-            HGDIOBJ cbOld = SelectObject(mem, closeBr);
-            HGDIOBJ cpOld = SelectObject(mem, GetStockObject(NULL_PEN));
-            RoundRect(mem, closeRc.left, closeRc.top, closeRc.right, closeRc.bottom, Sc(5), Sc(5));
-            SelectObject(mem, cbOld);
-            SelectObject(mem, cpOld);
-            SetTextColor(mem, RGB(220, 225, 235));
-            DrawTextW(mem, L"×", -1, &closeRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        }
+        for (size_t i = 0; i < m_entries.size(); i++) {
+            const auto& e = m_entries[i];
+            const bool isSel = (i == m_sel);
+            D2D1_RECT_F card{
+                macui::PxToDip(e.cardRc.left, m_dpiScale),
+                macui::PxToDip(e.cardRc.top, m_dpiScale),
+                macui::PxToDip(e.cardRc.right, m_dpiScale),
+                macui::PxToDip(e.cardRc.bottom, m_dpiScale),
+            };
+            D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(card, 10.0f, 10.0f);
 
-        if (e.iconic && e.icon) {
-            int cx = (e.cardRc.left + e.cardRc.right - bigIcon) / 2;
-            int cy = e.cardRc.top + titleH + ((e.cardRc.bottom - e.cardRc.top - titleH) - bigIcon) / 2;
-            DrawIconEx(mem, cx, cy, e.icon, bigIcon, bigIcon, 0, nullptr, DI_NORMAL);
+            brush->SetColor(isSel ? macui::D2DColor(0x1A2538, 0.72f)
+                                  : macui::D2DColor(0x161922, 0.56f));
+            rt->FillRoundedRectangle(rr, brush.Get());
+
+            brush->SetColor(isSel ? macui::D2DColor(0x4CA6FF, 0.92f)
+                                  : macui::D2DColor(0xFFFFFF, 0.10f));
+            rt->DrawRoundedRectangle(rr, brush.Get(), isSel ? 2.0f : 1.0f);
+
+            ComPtr<ID2D1Bitmap> iconBmp;
+            if (e.icon) {
+                iconBmp = CreateD2DBitmapFromHicon(rt, gfx.wic.Get(), e.icon);
+            }
+
+            if (iconBmp) {
+                float ix = card.left + 8.0f;
+                float iy = card.top + (titleH - smallIcon) * 0.5f;
+                rt->DrawBitmap(iconBmp.Get(), D2D1::RectF(ix, iy, ix + smallIcon, iy + smallIcon),
+                               1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            }
+
+            RECT closePx = CloseButtonRect(e.cardRc);
+            D2D1_RECT_F closeRc{
+                macui::PxToDip(closePx.left, m_dpiScale),
+                macui::PxToDip(closePx.top, m_dpiScale),
+                macui::PxToDip(closePx.right, m_dpiScale),
+                macui::PxToDip(closePx.bottom, m_dpiScale),
+            };
+            D2D1_RECT_F textRc{card.left + 30.0f, card.top + 2.0f,
+                               std::max(card.left + 38.0f, closeRc.left - 4.0f), card.top + titleH};
+            brush->SetColor(isSel ? macui::D2DColor(0xFFFFFF, 1.0f)
+                                  : macui::D2DColor(0xD8DCE6, 0.95f));
+            rt->DrawText(e.title.c_str(), static_cast<UINT32>(e.title.size()),
+                         gfx.titleFmt.Get(), textRc, brush.Get(),
+                         D2D1_DRAW_TEXT_OPTIONS_CLIP);
+
+            if (isSel) {
+                D2D1_ROUNDED_RECT closePill = D2D1::RoundedRect(closeRc, 5.0f, 5.0f);
+                brush->SetColor(macui::D2DColor(0xFFFFFF, 0.14f));
+                rt->FillRoundedRectangle(closePill, brush.Get());
+
+                float cx = (closeRc.left + closeRc.right) * 0.5f;
+                float cy = (closeRc.top + closeRc.bottom) * 0.5f;
+                float r = 3.8f;
+                brush->SetColor(macui::D2DColor(0xDCE1EB, 0.95f));
+                rt->DrawLine(D2D1::Point2F(cx - r, cy - r), D2D1::Point2F(cx + r, cy + r), brush.Get(), 1.4f);
+                rt->DrawLine(D2D1::Point2F(cx + r, cy - r), D2D1::Point2F(cx - r, cy + r), brush.Get(), 1.4f);
+            }
+
+            if (e.iconic && iconBmp) {
+                float cx = (card.left + card.right - bigIcon) * 0.5f;
+                float cy = card.top + titleH + ((card.bottom - card.top - titleH) - bigIcon) * 0.5f;
+                rt->DrawBitmap(iconBmp.Get(), D2D1::RectF(cx, cy, cx + bigIcon, cy + bigIcon),
+                               1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            }
         }
     }
 
-    DeleteObject(closeBr);
-    DeleteObject(selPen);
-    DeleteObject(normPen);
-    DeleteObject(selCardBr);
-    DeleteObject(cardBr);
-    if (oldFont) SelectObject(mem, oldFont);
-
-    BitBlt(hdc, 0, 0, m_winW, m_winH, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, oldBmp);
-    DeleteObject(bmp);
-    DeleteDC(mem);
+    m_surface.EndAndBlit(hdc);
 }
 
 LRESULT CALLBACK AltTabSwitcher::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -466,6 +563,10 @@ LRESULT CALLBACK AltTabSwitcher::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPA
     if (!self) return DefWindowProcW(hWnd, msg, wParam, lParam);
 
     switch (msg) {
+        case WM_NCCALCSIZE:
+            return 0;
+        case WM_NCHITTEST:
+            return HTCLIENT;
         case WM_ERASEBKGND:
             return 1;
         case WM_PAINT: {

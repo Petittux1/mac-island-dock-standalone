@@ -3,6 +3,7 @@
 #include <objbase.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -21,6 +22,7 @@ constexpr PCWSTR kSupervisorMutex = L"Local\\MacIslandDock_Supervisor";
 constexpr PCWSTR kStopSupervisorEvent = L"Local\\MacIslandDock_StopSupervisor";
 constexpr PCWSTR kCtrlClassName = L"MacIslandDock_Control";
 constexpr UINT WM_APP_QUERY_TRAY_COUNT = WM_APP + 205;
+std::atomic<bool> g_cleanExiting{false};
 
 void LogCrashLine(const std::wstring& line) {
     PWSTR appData = nullptr;
@@ -43,6 +45,9 @@ void LogCrashLine(const std::wstring& line) {
 }
 
 LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep) {
+    if (g_cleanExiting.load(std::memory_order_acquire)) {
+        TerminateProcess(GetCurrentProcess(), 0);
+    }
     DWORD code = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionCode : 0;
     void* addr = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionAddress : nullptr;
     WCHAR buf[192]{};
@@ -264,13 +269,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         DispatchMessageW(&msg);
     }
 
+    g_cleanExiting.store(true, std::memory_order_release);
     if (!noDock) {
         dock.Stop();
         g_activeDock = nullptr;
     }
-    StandaloneIslandUninit();
     shell.Stop();
     g_activeShell = nullptr;
+    StandaloneIslandUninit();
 
     if (hCtrl) DestroyWindow(hCtrl);
     WhShim_Shutdown();

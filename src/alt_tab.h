@@ -3,6 +3,8 @@
 #include <windows.h>
 #include <dwmapi.h>
 
+#include "mac_ui_theme.h"
+
 #include <atomic>
 #include <string>
 #include <vector>
@@ -43,7 +45,7 @@ class AltTabSwitcher {
     static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
     HWND m_hwnd = nullptr;
-    HFONT m_font = nullptr;
+    macui::MacGlassSurface m_surface;
     std::atomic<bool>* m_switchingFlag = nullptr;
     bool m_open = false;
     bool m_hoverArmed = false;

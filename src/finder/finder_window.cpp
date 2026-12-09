@@ -25,6 +25,20 @@ constexpr float kStatusH = 24.0f;
 constexpr float kGridZoomDips[] = {64.0f, 80.0f, 96.0f, 120.0f, 152.0f, 192.0f};
 constexpr int kGridZoomCount = static_cast<int>(sizeof(kGridZoomDips) / sizeof(kGridZoomDips[0]));
 
+struct DetailsZoomLevel {
+    float iconDip;
+    float fontDip;
+};
+constexpr DetailsZoomLevel kDetailsZoomLevels[] = {
+    {16.0f, 12.0f},
+    {20.0f, 13.0f},
+    {26.0f, 14.5f},
+    {32.0f, 16.0f},
+    {40.0f, 18.0f},
+    {48.0f, 20.0f},
+};
+constexpr int kDetailsZoomCount = static_cast<int>(sizeof(kDetailsZoomLevels) / sizeof(kDetailsZoomLevels[0]));
+
 constexpr UINT_PTR kSearchDebounceTimerId = 1;
 constexpr UINT_PTR kAnimTimerId = 2;
 constexpr UINT WM_APP_THUMBS_READY = WM_APP + 311;
@@ -86,11 +100,23 @@ MacFinderWindow::~MacFinderWindow() {
         }
         m_pendingThumbs.clear();
     }
+    if (m_detailsImageList) {
+        ImageList_Destroy(m_detailsImageList);
+        m_detailsImageList = nullptr;
+    }
     if (m_gridImageList) {
         ImageList_Destroy(m_gridImageList);
         m_gridImageList = nullptr;
     }
     DiscardD2D();
+    if (m_listFont) {
+        DeleteObject(m_listFont);
+        m_listFont = nullptr;
+    }
+    if (m_headerFont) {
+        DeleteObject(m_headerFont);
+        m_headerFont = nullptr;
+    }
     if (m_editFont) {
         DeleteObject(m_editFont);
         m_editFont = nullptr;
@@ -217,6 +243,12 @@ void MacFinderWindow::CreateChildControls() {
     macui::StyleDarkListView(m_list);
     SetWindowSubclass(m_list, ListWheelSubclassProc, 0x4D414357, reinterpret_cast<DWORD_PTR>(this));
 
+    int hdrPx = -macui::DipToPx(12.5f, m_dpiScale);
+    m_headerFont = CreateFontW(hdrPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                               DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                               CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, macui::kFontUi);
+    ApplyDetailsZoom();
+
     int fontPx = -macui::DipToPx(13.0f, m_dpiScale);
     m_editFont = CreateFontW(fontPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                              DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
@@ -243,6 +275,68 @@ void MacFinderWindow::CreateChildControls() {
     SetWindowLongPtrW(m_searchEdit, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
     m_origSearchProc = reinterpret_cast<WNDPROC>(
         SetWindowLongPtrW(m_searchEdit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(SearchEditProc)));
+}
+
+void MacFinderWindow::ApplyDetailsZoom() {
+    if (!m_list) return;
+    m_detailsZoomIdx = std::clamp(m_detailsZoomIdx, 0, kDetailsZoomCount - 1);
+    const auto& lvl = kDetailsZoomLevels[m_detailsZoomIdx];
+
+    if (!m_headerFont) {
+        int hdrPx = -macui::DipToPx(12.5f, m_dpiScale);
+        m_headerFont = CreateFontW(hdrPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                   CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, macui::kFontUi);
+    }
+
+    int rowFontPx = -macui::DipToPx(lvl.fontDip, m_dpiScale);
+    HFONT nextFont = CreateFontW(rowFontPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                 CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, macui::kFontUi);
+    if (nextFont) {
+        SendMessageW(m_list, WM_SETFONT, reinterpret_cast<WPARAM>(nextFont), TRUE);
+        if (m_listFont) DeleteObject(m_listFont);
+        m_listFont = nextFont;
+    }
+    if (HWND hdr = ListView_GetHeader(m_list); hdr && m_headerFont) {
+        SendMessageW(hdr, WM_SETFONT, reinterpret_cast<WPARAM>(m_headerFont), TRUE);
+    }
+
+    if (m_detailsZoomIdx == 0) {
+        if (m_sysSmallIcons) {
+            ListView_SetImageList(m_list, reinterpret_cast<HIMAGELIST>(m_sysSmallIcons), LVSIL_SMALL);
+        }
+        return;
+    }
+
+    int wantPx = macui::DipToPx(lvl.iconDip, m_dpiScale);
+    if (!m_detailsImageList || m_detailsIconPx != wantPx) {
+        if (m_detailsImageList) {
+            ImageList_Destroy(m_detailsImageList);
+            m_detailsImageList = nullptr;
+        }
+        m_detailsIconMap.clear();
+        m_detailsIconPx = wantPx;
+        m_detailsImageList = ImageList_Create(wantPx, wantPx, ILC_COLOR32, 32, 32);
+    }
+    if (m_detailsImageList) {
+        ListView_SetImageList(m_list, m_detailsImageList, LVSIL_SMALL);
+    }
+}
+
+int MacFinderWindow::GetOrAddDetailsIconTile(int sysIconIdx) {
+    if (!m_detailsImageList || sysIconIdx < 0) return -1;
+    if (auto it = m_detailsIconMap.find(sysIconIdx); it != m_detailsIconMap.end()) {
+        return it->second;
+    }
+    HBITMAP tile = ComposeIconTile(reinterpret_cast<HIMAGELIST>(m_sysLargeIcons), sysIconIdx, m_detailsIconPx);
+    if (!tile) return -1;
+    int idx = ImageList_Add(m_detailsImageList, tile, nullptr);
+    DeleteObject(tile);
+    if (idx >= 0) {
+        m_detailsIconMap[sysIconIdx] = idx;
+    }
+    return idx;
 }
 
 void MacFinderWindow::EnsureGridImageList() {
@@ -277,45 +371,33 @@ void MacFinderWindow::AdjustZoom(int wheelDelta) {
     if (steps == 0) return;
     m_wheelAccum -= steps * WHEEL_DELTA;
 
-    bool changed = false;
-    while (steps > 0) {
-        if (tab->viewMode == ViewMode::Details) {
-            tab->viewMode = ViewMode::Grid;
-            m_gridZoomIdx = 0;
-            changed = true;
-        } else if (m_gridZoomIdx + 1 < kGridZoomCount) {
-            m_gridZoomIdx++;
-            changed = true;
-        }
-        steps--;
-    }
-    while (steps < 0) {
-        if (tab->viewMode == ViewMode::Grid) {
-            if (m_gridZoomIdx > 0) {
-                m_gridZoomIdx--;
-                changed = true;
-            } else {
-                tab->viewMode = ViewMode::Details;
-                changed = true;
-            }
-        }
-        steps++;
-    }
-    if (!changed) return;
-
     std::wstring selName;
-    int selRow = ListView_GetNextItem(m_list, -1, LVNI_SELECTED);
+    int selRow = m_list ? ListView_GetNextItem(m_list, -1, LVNI_SELECTED) : -1;
     if (selRow >= 0 && selRow < static_cast<int>(tab->visibleIndices.size())) {
         selName = tab->items[tab->visibleIndices[selRow]].name;
     }
 
-    EnsureGridImageList();
-    DWORD lvView = (tab->viewMode == ViewMode::Grid) ? LV_VIEW_ICON : LV_VIEW_DETAILS;
-    SendMessageW(m_list, LVM_SETVIEW, lvView, 0);
-    PopulateListView(selName);
-    if (tab->viewMode == ViewMode::Grid) {
-        StartAsyncItemMediaWorker();
+    if (tab->viewMode == ViewMode::Details) {
+        int nextIdx = std::clamp(m_detailsZoomIdx + steps, 0, kDetailsZoomCount - 1);
+        if (nextIdx == m_detailsZoomIdx) return;
+        m_detailsZoomIdx = nextIdx;
+        ApplyDetailsZoom();
+        PopulateListView(selName);
+        int curSel = m_list ? ListView_GetNextItem(m_list, -1, LVNI_SELECTED) : -1;
+        if (curSel >= 0) ListView_EnsureVisible(m_list, curSel, FALSE);
+        RenderChrome();
+        return;
     }
+
+    int nextIdx = std::clamp(m_gridZoomIdx + steps, 0, kGridZoomCount - 1);
+    if (nextIdx == m_gridZoomIdx) return;
+    m_gridZoomIdx = nextIdx;
+    EnsureGridImageList();
+    SendMessageW(m_list, LVM_SETVIEW, LV_VIEW_ICON, 0);
+    PopulateListView(selName);
+    int curSel = m_list ? ListView_GetNextItem(m_list, -1, LVNI_SELECTED) : -1;
+    if (curSel >= 0) ListView_EnsureVisible(m_list, curSel, FALSE);
+    StartAsyncItemMediaWorker();
     RenderChrome();
 }
 
@@ -323,11 +405,25 @@ void MacFinderWindow::ResetZoom() {
     FinderTab* tab = ActiveTab();
     if (!tab) return;
     m_wheelAccum = 0;
+
+    std::wstring selName;
+    int selRow = m_list ? ListView_GetNextItem(m_list, -1, LVNI_SELECTED) : -1;
+    if (selRow >= 0 && selRow < static_cast<int>(tab->visibleIndices.size())) {
+        selName = tab->items[tab->visibleIndices[selRow]].name;
+    }
+
+    if (tab->viewMode == ViewMode::Details) {
+        m_detailsZoomIdx = 0;
+        ApplyDetailsZoom();
+        PopulateListView(selName);
+        RenderChrome();
+        return;
+    }
+
     m_gridZoomIdx = 2;
-    tab->viewMode = ViewMode::Grid;
     EnsureGridImageList();
     SendMessageW(m_list, LVM_SETVIEW, LV_VIEW_ICON, 0);
-    PopulateListView();
+    PopulateListView(selName);
     StartAsyncItemMediaWorker();
     RenderChrome();
 }
@@ -446,18 +542,20 @@ void MacFinderWindow::LayoutChildren() {
 void MacFinderWindow::ComputeGeometry(float winW, float winH) {
     // 1. Tabs across Liquid Glass titlebar
     const float tabsLeft = 88.0f;
-    const float tabsRightMax = std::max(tabsLeft + 120.0f, winW - 44.0f);
+    const float newTabW = 24.0f;
+    const float tabsRightMax = std::max(tabsLeft + 80.0f, winW - 12.0f - newTabW - 4.0f);
     const int nTabs = static_cast<int>(m_tabs.size());
     float availW = tabsRightMax - tabsLeft;
-    float tabW = nTabs > 0 ? std::clamp((availW - (nTabs - 1) * 6.0f) / nTabs, 92.0f, 180.0f) : 140.0f;
+    float tabW = nTabs > 0 ? std::clamp((availW - (nTabs - 1) * 6.0f) / nTabs, 56.0f, 180.0f) : 140.0f;
 
     float curX = tabsLeft;
     for (int i = 0; i < nTabs; i++) {
         m_tabs[i].tabRect = D2D1::RectF(curX, 6.0f, curX + tabW, 34.0f);
-        m_tabs[i].closeRect = D2D1::RectF(curX + tabW - 22.0f, 10.0f, curX + tabW - 6.0f, 30.0f);
+        m_tabs[i].closeRect = D2D1::RectF(curX + tabW - 23.0f, 11.0f, curX + tabW - 5.0f, 29.0f);
         curX += tabW + 6.0f;
     }
-    m_newTabRect = D2D1::RectF(curX + 2.0f, 8.0f, curX + 28.0f, 32.0f);
+    float newTabX = std::min(curX + 2.0f, winW - 12.0f - newTabW);
+    m_newTabRect = D2D1::RectF(newTabX, 8.0f, newTabX + newTabW, 32.0f);
 
     // 2. Cleaner Toolbar
     const float tbTop = kTitlebarH + 7.0f;
@@ -702,29 +800,42 @@ void MacFinderWindow::RenderChrome(HDC targetDc) {
         }
 
         brush->SetColor(isActiveTab ? macui::kTextPrimaryD2D() : macui::kTextSecondaryD2D());
+        float titleRight = (m_tabs.size() > 1) ? (t.closeRect.left - 4.0f) : (t.tabRect.right - 10.0f);
         D2D1_RECT_F titleRect = D2D1::RectF(t.tabRect.left + 12.0f, t.tabRect.top,
-                                            t.closeRect.left - 2.0f, t.tabRect.bottom);
+                                            std::max(t.tabRect.left + 20.0f, titleRight), t.tabRect.bottom);
         rt->DrawTextW(t.title.c_str(), static_cast<UINT32>(t.title.size()),
                       isActiveTab ? m_fontUi12Semi.Get() : m_fontUi12.Get(), titleRect, brush.Get());
 
         if (m_tabs.size() > 1 && (isActiveTab || isHovered)) {
-            if (m_hoverHit.kind == ChromeHitKind::TabClose && m_hoverHit.index == i) {
-                brush->SetColor(macui::kHoverOverlayD2D());
-                rt->FillRoundedRectangle(D2D1::RoundedRect(t.closeRect, 4.0f, 4.0f), brush.Get());
+            const bool closeHover = (m_hoverHit.kind == ChromeHitKind::TabClose && m_hoverHit.index == i);
+            if (closeHover) {
+                brush->SetColor(macui::D2DColor(0xFFFFFF, 0.14f));
+                rt->FillRoundedRectangle(D2D1::RoundedRect(t.closeRect, 5.0f, 5.0f), brush.Get());
                 brush->SetColor(macui::kTextPrimaryD2D());
             } else {
-                brush->SetColor(macui::kTextMutedD2D());
+                brush->SetColor(macui::kTextSecondaryD2D());
             }
-            rt->DrawTextW(L"\u00D7", 1, m_fontGlyph11.Get(), t.closeRect, brush.Get());
+            float cx = (t.closeRect.left + t.closeRect.right) * 0.5f;
+            float cy = (t.closeRect.top + t.closeRect.bottom) * 0.5f;
+            float r = 3.4f;
+            rt->DrawLine(D2D1::Point2F(cx - r, cy - r), D2D1::Point2F(cx + r, cy + r), brush.Get(), 1.4f);
+            rt->DrawLine(D2D1::Point2F(cx + r, cy - r), D2D1::Point2F(cx - r, cy + r), brush.Get(), 1.4f);
         }
     }
 
     // '+' New Tab glass button
-    if (m_hoverHit.kind == ChromeHitKind::NewTab) {
+    const bool newTabHover = (m_hoverHit.kind == ChromeHitKind::NewTab);
+    if (newTabHover) {
         macui::DrawLiquidGlassPill(rt, brush.Get(), m_newTabRect, 6.0f, false, true);
     }
-    brush->SetColor(macui::kTextSecondaryD2D());
-    rt->DrawTextW(L"+", 1, m_fontUi12Semi.Get(), m_newTabRect, brush.Get());
+    brush->SetColor(newTabHover ? macui::kTextPrimaryD2D() : macui::kTextSecondaryD2D());
+    {
+        float ncx = (m_newTabRect.left + m_newTabRect.right) * 0.5f;
+        float ncy = (m_newTabRect.top + m_newTabRect.bottom) * 0.5f;
+        float nr = 4.6f;
+        rt->DrawLine(D2D1::Point2F(ncx - nr, ncy), D2D1::Point2F(ncx + nr, ncy), brush.Get(), 1.5f);
+        rt->DrawLine(D2D1::Point2F(ncx, ncy - nr), D2D1::Point2F(ncx, ncy + nr), brush.Get(), 1.5f);
+    }
 
     const FinderTab* tab = ActiveTab();
     const bool canBack = tab && tab->historyIndex > 0;
@@ -1071,6 +1182,7 @@ void MacFinderWindow::AddTab(const std::wstring& path, bool switchTo) {
     if (switchTo) {
         SwitchToTab(static_cast<int>(m_tabs.size()) - 1);
     } else {
+        LayoutChildren();
         RenderChrome();
     }
 }
@@ -1339,6 +1451,9 @@ void MacFinderWindow::PopulateListView(const std::wstring& selectName) {
                 item.gridImageIndex = GetOrAddGridIconTile(item.iconIndex);
             }
             imgIdx = item.gridImageIndex;
+        } else if (m_detailsZoomIdx > 0) {
+            int tileIdx = GetOrAddDetailsIconTile(item.iconIndex);
+            if (tileIdx >= 0) imgIdx = tileIdx;
         }
 
         LVITEMW lvi{};
@@ -1385,6 +1500,8 @@ void MacFinderWindow::ApplyViewMode(ViewMode mode) {
 
     if (mode == ViewMode::Grid) {
         EnsureGridImageList();
+    } else {
+        ApplyDetailsZoom();
     }
     DWORD lvView = (mode == ViewMode::Grid) ? LV_VIEW_ICON : LV_VIEW_DETAILS;
     SendMessageW(m_list, LVM_SETVIEW, lvView, 0);
@@ -1543,7 +1660,7 @@ void MacFinderWindow::ApplyCompletedThumbs() {
             lvi.iItem = it->second;
             lvi.iImage = isGrid
                 ? (item.gridImageIndex >= 0 ? item.gridImageIndex : GetOrAddGridIconTile(item.iconIndex))
-                : item.iconIndex;
+                : (m_detailsZoomIdx > 0 ? GetOrAddDetailsIconTile(item.iconIndex) : item.iconIndex);
             ListView_SetItem(m_list, &lvi);
         }
     }
@@ -2096,6 +2213,11 @@ LRESULT MacFinderWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_DPICHANGED: {
             m_dpiScale = static_cast<float>(HIWORD(wParam)) / 96.0f;
             DiscardD2D();
+            if (m_headerFont) {
+                DeleteObject(m_headerFont);
+                m_headerFont = nullptr;
+            }
+            ApplyDetailsZoom();
             MARGINS glassMargins{
                 macui::DipToPx(kSidebarW, m_dpiScale), 0,
                 macui::DipToPx(kTitlebarH, m_dpiScale), 0

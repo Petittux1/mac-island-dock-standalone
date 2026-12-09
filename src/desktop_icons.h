@@ -67,6 +67,7 @@ class DesktopIcons {
     void CreateNewFolder();
     void CreateNewTextFile();
     void ToggleIconsVisible();
+    void ToggleSnapToGrid();
     void ResetIconLayout();
 
     void BeginDrag(int leadIndex, POINT startListClientPt);
@@ -85,6 +86,7 @@ class DesktopIcons {
     int m_cellW = 88;
     int m_cellH = 92;
     bool m_iconsHidden = false;
+    bool m_snapToGrid = false;
 
     std::vector<DesktopItem> m_items;
     std::unordered_map<std::wstring, POINT> m_savedPos;
@@ -92,6 +94,8 @@ class DesktopIcons {
     std::wstring m_publicDesktop;
 
     bool m_dragging = false;
+    bool m_contextMenuOpen = false;
+    ULONGLONG m_lastRClickTick = 0;
     HIMAGELIST m_dragImage = nullptr;
     POINT m_dragStartClient{};
     std::vector<int> m_dragIndices;

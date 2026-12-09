@@ -30,20 +30,20 @@ This repository cleanly separates **adapted upstream components** from **origina
 | **Dynamic Island, Notch Panels & App Launcher Core** | **Adapted** (patched at build time) | **caliberda** — [Mac Island & Dock](https://github.com/cesarkali) ([website](https://island.caliberda.com.br), v3.4.1, **GPL-3.0**) | [`tools/prepare_island_core.py`](tools/prepare_island_core.py) patches upstream `mac-island-dock.wh.cpp` to strip Windhawk/Explorer hook dependencies, cap animation frame rate at 60 FPS, avoid idle tick morph animations, fix non-admin Launcher app launches without `explorer.exe`, and add Explorer/Settings/Power/Admin Launcher controls. |
 | **Taskbar Auto-Hide XAML Foundations** | **Upstream reference** | **m417z** — [Windhawk](https://windhawk.net) / [GitHub](https://github.com/m417z) | Credited in `mac-island-dock.wh.cpp` for Windhawk and the taskbar auto-hide XAML code included in upstream's source. |
 | **Reversible Debloat List & `Win+R` Command Parsing** | **Inspired by / Adapted concepts** | **Lemxy** — [WinRust](https://github.com/Lemxy/WinRust) (**MIT / Apache-2.0**) | [`scripts/debloat.ps1`](scripts/debloat.ps1) adapts WinRust's telemetry/consumer-feature service and policy set with full JSON backup & `-Undo` rollback; `SplitCommandLikeWinRust` in [`src/run_dialog.cpp`](src/run_dialog.cpp) adapts WinRust's `Win+R` path/argument splitting logic. **No Rust code is included** — everything in this repo is C++23 and PowerShell. |
-| **`MacFinder.exe`** (`src/finder/*`) | **Original** | This repository | Native C++23 Direct2D dark Liquid Glass file manager: multi-tabs, breadcrumb & editable address bar, instant folder load, async photo/video/PDF thumbnails, **Ctrl+Mouse Wheel** 6-level zoom (`Ctrl+-`/`Ctrl+=`/`Ctrl+0`), Quick Preview side pane (`Space`), live filter search, full native Windows right-click context menu (isolated `MacFinder_CtxHost`) with inline `F2` rename, `CF_HDROP` Cut/Copy/Paste, drag-and-drop, and `ReadDirectoryChangesW` auto-refresh. |
+| **`MacFinder.exe`** (`src/finder/*`) | **Original** | This repository | Native C++23 Direct2D dark Liquid Glass file manager: multi-tabs (crisp vector `×`/`+` chrome), breadcrumb & editable address bar, instant folder load, async photo/video/PDF thumbnails, **Ctrl+Mouse Wheel** 6-level zoom within the active Details or Grid view (`Ctrl+-`/`Ctrl+=`/`Ctrl+0`), Quick Preview side pane (`Space`), live filter search, full native Windows right-click context menu (isolated `MacFinder_CtxHost`) with inline `F2` rename, `CF_HDROP` Cut/Copy/Paste, drag-and-drop, and `ReadDirectoryChangesW` auto-refresh. |
 | **`MacActivityMonitor.exe`** (`src/monitor/*`) | **Original** | This repository | Native C++23 Direct2D dark Liquid Glass task & resource monitor: virtual `LVS_OWNERDATA` process table (CPU, private RAM, GPU, disk, threads; end task/tree/run as admin/open location), live 60s CPU (total + per-core), memory, and multi-GPU (DXGI + PDH) graphs, 1-click Startup apps toggle, and a fallback button to open stock `Taskmgr.exe`. |
 | **Standalone Shell Host & Watchdog** (`src/shell_host.*`, `src/main.cpp`) | **Original** | This repository | Full `Winlogon\Shell` host: owns `Shell_TrayWnd` / tray IPC, spawns startup entries & desktop wallpaper, manages global hotkeys (`Win`, `Win+E`, `Win+R`, `Ctrl+Shift+Esc`, `Alt+Tab`, etc.), and runs an auto-restarting crash supervisor with automatic `explorer.exe` fallback after repeated crashes. |
-| **Standalone macOS Dock** (`src/standalone_dock.*`) | **Original** | This repository | Floating macOS-style Glass Dock with live running app grouping, File Explorer pinning routed to `MacFinder.exe`, pinned shortcuts, and Recycle Bin access. |
-| **Native Desktop Icons** (`src/desktop_icons.*`) | **Original** | This repository | Borderless desktop icon host on the wallpaper using ComCtl32 v6 `SysListView32` with drag-to-reposition and Windows right-click context menus. |
-| **macOS Alt+Tab Switcher & Spotlight `Win+R`** (`src/alt_tab.*`, `src/run_dialog.*`) | **Original** | This repository | Frosted glass `Alt+Tab` task switcher overlay and Spotlight-style `Win+R` run prompt with history/autocompletion. |
-| **Liquid Glass Design System & Windhawk Shim** (`src/mac_ui_theme.h`, `src/windhawk_*`) | **Original** | This repository | Shared Win11 Acrylic (`DWMWA_SYSTEMBACKDROP_TYPE`) + 32-bit premultiplied Direct2D `Liquid Glass` drawing helpers, vector traffic lights, dark header subclassing, and an in-process Windhawk API compatibility shim. |
+| **Standalone macOS Dock** (`src/standalone_dock.*`) | **Original** | This repository | Floating macOS-style Glass Dock with drag-and-drop icon reordering & `Lock Dock` toggle, optional **macOS Squircle Icons** (`SHIL_JUMBO` 256×256 superellipse SDF), live running app grouping, File Explorer pinning routed to `MacFinder.exe`, pinned shortcuts, and Recycle Bin access. |
+| **Native Desktop Icons** (`src/desktop_icons.*`) | **Original** | This repository | Borderless desktop icon host on the wallpaper using ComCtl32 v6 `SysListView32` with free macOS-style placement, optional `Aligner sur la grille` / `Réorganiser` layout actions, drag-to-reposition, and dark Liquid Glass context menus. |
+| **macOS Alt+Tab Switcher & Spotlight `Win+R`** (`src/alt_tab.*`, `src/run_dialog.*`) | **Original** | This repository | Dark Win11 Acrylic Liquid Glass `Alt+Tab` task switcher overlay and Spotlight-style `Win+R` run prompt with history/autocompletion. |
+| **Liquid Glass Design System & Windhawk Shim** (`src/mac_ui_theme.h`, `src/mac_glass_menu.*`, `src/windhawk_*`) | **Original** | This repository | Shared Win11 Acrylic (`DWMWA_SYSTEMBACKDROP_TYPE`) + 32-bit premultiplied Direct2D `Liquid Glass` drawing helpers, custom dark Liquid Glass popup menus, vector traffic lights, dark header subclassing, and an in-process Windhawk API compatibility shim. |
 
 ---
 
 ## Quick Setup (Prebuilt Release — Recommended)
 
 ### 1. Download and Extract
-1. Go to the [Releases](https://github.com/Petittux1/mac-island-dock-standalone/releases) page and download `MacIslandDock-Standalone-v2.0.0-win64.zip`.
+1. Go to the [Releases](https://github.com/Petittux1/mac-island-dock-standalone/releases) page and download `MacIslandDock-Standalone-v2.1.0-win64.zip`.
 2. Extract it to a permanent folder (for example `C:\Tools\MacIslandDock\`). You should have:
    - `MacIslandDock.exe`
    - `MacFinder.exe`
@@ -112,7 +112,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\debloat.ps1 -Undo
 ### MacFinder (`MacFinder.exe`)
 | Shortcut | Action |
 |---|---|
-| `Ctrl + Mouse Wheel` / `Ctrl + +` / `Ctrl + -` / `Ctrl + 0` | Zoom icons/grid (6 steps, `64`–`192 DIP`, auto-switches Details <-> Grid) |
+| `Ctrl + Mouse Wheel` / `Ctrl + +` / `Ctrl + -` / `Ctrl + 0` | Zoom icons/rows/grid (6 steps within active Details or Grid view) |
 | `Ctrl + T` / `Ctrl + W` / `Ctrl + Tab` | New tab / Close tab / Switch tab |
 | `Ctrl + L` or `Alt + D` | Edit address bar path |
 | `Ctrl + F` | Focus search box |

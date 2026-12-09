@@ -156,6 +156,12 @@ void EnsureSettingDefaults() {
     if (WhShim_GetSettingInt(L"hiding.hideDuration", -1) == -1) {
         WhShim_SetSettingInt(L"hiding.hideDuration", 220);
     }
+    if (WhShim_GetSettingInt(L"dock.locked", -1) == -1) {
+        WhShim_SetSettingInt(L"dock.locked", 0);
+    }
+    if (WhShim_GetSettingInt(L"dock.squircleIcons", -1) == -1) {
+        WhShim_SetSettingInt(L"dock.squircleIcons", 1);
+    }
 }
 
 struct UrlContentOwned {

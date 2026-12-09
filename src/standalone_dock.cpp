@@ -6,6 +6,7 @@
 #include <cmath>
 
 #include "standalone_dock.h"
+#include "mac_glass_menu.h"
 #include "windhawk_shim.h"
 #include "island_core.h"
 
@@ -16,6 +17,7 @@
 #include <dwrite.h>
 #include <dwmapi.h>
 #include <wincodec.h>
+#include <commoncontrols.h>
 #include <shlobj.h>
 #include <shellscalingapi.h>
 #include <shlwapi.h>
@@ -408,6 +410,8 @@ void StandaloneDock::LoadSettings() {
     m_cfg.showDurationMs = std::clamp(WhShim_GetSettingInt(L"hiding.showDuration", 260), 0, 1000);
     m_cfg.hideDurationMs = std::clamp(WhShim_GetSettingInt(L"hiding.hideDuration", 220), 0, 1000);
     m_cfg.fullscreenGuard = WhShim_GetSettingInt(L"hiding.fullscreenGuard", 1) != 0;
+    m_cfg.locked = WhShim_GetSettingInt(L"dock.locked", 0) != 0;
+    m_cfg.squircleIcons = WhShim_GetSettingInt(L"dock.squircleIcons", 1) != 0;
 }
 
 void StandaloneDock::LoadOrImportPins() {
@@ -571,10 +575,15 @@ void StandaloneDock::RebuildItems() {
         return TRUE;
     }, reinterpret_cast<LPARAM>(&ctx));
 
-    // Preserve previous smooth animation scales/bounce by key
-    std::unordered_map<std::wstring, std::pair<float, double>> prevAnim;
+    // Preserve previous smooth animation scales/bounce/slide by key
+    struct PrevAnim {
+        float scale = 1.0f;
+        double bounce = -1.0;
+        float slide = 0.0f;
+    };
+    std::unordered_map<std::wstring, PrevAnim> prevAnim;
     for (const auto& it : m_items) {
-        prevAnim[it.key] = {it.currentScale, it.bounceStart};
+        prevAnim[it.key] = {it.currentScale, it.bounceStart, it.slideOffsetX};
     }
 
     m_items.clear();
@@ -586,7 +595,8 @@ void StandaloneDock::RebuildItems() {
         startItem.isStartButton = true;
         startItem.isPinned = true;
         if (auto it = prevAnim.find(startItem.key); it != prevAnim.end()) {
-            startItem.currentScale = it->second.first;
+            startItem.currentScale = it->second.scale;
+            startItem.slideOffsetX = it->second.slide;
         }
         m_items.push_back(std::move(startItem));
     }
@@ -616,13 +626,15 @@ void StandaloneDock::RebuildItems() {
         }
         di.isActive = !di.windows.empty();
         if (auto it = prevAnim.find(di.key); it != prevAnim.end()) {
-            di.currentScale = it->second.first;
-            di.bounceStart = it->second.second;
+            di.currentScale = it->second.scale;
+            di.bounceStart = it->second.bounce;
+            di.slideOffsetX = it->second.slide;
         }
         m_items.push_back(std::move(di));
     }
 
-    // Group unmatched running windows
+    // Group unmatched running windows and preserve custom unpinned order
+    std::vector<DockItem> unpinned;
     std::unordered_map<std::wstring, size_t> runningIdx;
     for (size_t i = 0; i < ctx.list.size(); i++) {
         if (winMatched[i]) continue;
@@ -638,14 +650,34 @@ void StandaloneDock::RebuildItems() {
             di.isActive = true;
             di.windows.push_back(w.hwnd);
             if (auto pa = prevAnim.find(di.key); pa != prevAnim.end()) {
-                di.currentScale = pa->second.first;
-                di.bounceStart = pa->second.second;
+                di.currentScale = pa->second.scale;
+                di.bounceStart = pa->second.bounce;
+                di.slideOffsetX = pa->second.slide;
             }
-            runningIdx[w.key] = m_items.size();
-            m_items.push_back(std::move(di));
+            runningIdx[w.key] = unpinned.size();
+            unpinned.push_back(std::move(di));
         } else {
-            m_items[it->second].windows.push_back(w.hwnd);
+            unpinned[it->second].windows.push_back(w.hwnd);
         }
+    }
+
+    std::erase_if(m_runningOrder, [&](const std::wstring& k) {
+        return runningIdx.find(k) == runningIdx.end();
+    });
+    for (const auto& di : unpinned) {
+        if (std::find(m_runningOrder.begin(), m_runningOrder.end(), di.key) == m_runningOrder.end()) {
+            m_runningOrder.push_back(di.key);
+        }
+    }
+    auto orderIndex = [&](const std::wstring& k) -> size_t {
+        auto it = std::find(m_runningOrder.begin(), m_runningOrder.end(), k);
+        return it != m_runningOrder.end() ? static_cast<size_t>(it - m_runningOrder.begin()) : SIZE_MAX;
+    };
+    std::stable_sort(unpinned.begin(), unpinned.end(), [&](const DockItem& a, const DockItem& b) {
+        return orderIndex(a.key) < orderIndex(b.key);
+    });
+    for (auto& di : unpinned) {
+        m_items.push_back(std::move(di));
     }
 }
 
@@ -826,14 +858,29 @@ bool StandaloneDock::EnsureSwapChain(int width, int height) {
 }
 
 HICON StandaloneDock::ExtractItemHicon(const DockItem& item, int pxSize) {
+    int reqPx = m_cfg.squircleIcons ? 256 : pxSize;
     if (!item.iconPath.empty()) {
         HICON hIcon = nullptr;
         UINT id = 0;
-        if (PrivateExtractIconsW(item.iconPath.c_str(), item.iconIndex, pxSize, pxSize,
+        if (PrivateExtractIconsW(item.iconPath.c_str(), item.iconIndex, reqPx, reqPx,
                                  &hIcon, &id, 1, LR_LOADFROMFILE) > 0 && hIcon) {
             return hIcon;
         }
         SHFILEINFOW sfi{};
+        if (SHGetFileInfoW(item.iconPath.c_str(), 0, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX)) {
+            ComPtr<IImageList> sysIl;
+            if (SUCCEEDED(SHGetImageList(0x4 /*SHIL_JUMBO*/, IID_PPV_ARGS(&sysIl))) && sysIl) {
+                if (SUCCEEDED(sysIl->GetIcon(sfi.iIcon, ILD_TRANSPARENT, &hIcon)) && hIcon) {
+                    return hIcon;
+                }
+            }
+            ComPtr<IImageList> extraIl;
+            if (SUCCEEDED(SHGetImageList(0x2 /*SHIL_EXTRALARGE*/, IID_PPV_ARGS(&extraIl))) && extraIl) {
+                if (SUCCEEDED(extraIl->GetIcon(sfi.iIcon, ILD_TRANSPARENT, &hIcon)) && hIcon) {
+                    return hIcon;
+                }
+            }
+        }
         if (SHGetFileInfoW(item.iconPath.c_str(), 0, &sfi, sizeof(sfi),
                            SHGFI_ICON | SHGFI_LARGEICON) && sfi.hIcon) {
             return sfi.hIcon;
@@ -859,8 +906,275 @@ ID2D1Bitmap* StandaloneDock::CreateBitmapFromHicon(HICON hIcon) {
                                 WICBitmapPaletteTypeMedianCut))) {
         return nullptr;
     }
+
+    if (!m_cfg.squircleIcons) {
+        ComPtr<ID2D1Bitmap> bmp;
+        if (FAILED(m_gfx->d2dCtx->CreateBitmapFromWicBitmap(conv.Get(), nullptr, &bmp))) {
+            return nullptr;
+        }
+        return bmp.Detach();
+    }
+
+    UINT srcW = 0, srcH = 0;
+    if (FAILED(conv->GetSize(&srcW, &srcH)) || srcW == 0 || srcH == 0) {
+        return nullptr;
+    }
+    std::vector<uint8_t> src(static_cast<size_t>(srcW) * srcH * 4);
+    if (FAILED(conv->CopyPixels(nullptr, srcW * 4, static_cast<UINT>(src.size()), src.data()))) {
+        ComPtr<ID2D1Bitmap> bmp;
+        if (FAILED(m_gfx->d2dCtx->CreateBitmapFromWicBitmap(conv.Get(), nullptr, &bmp))) {
+            return nullptr;
+        }
+        return bmp.Detach();
+    }
+
+    // 1. Locate tight bounding box of non-transparent pixels
+    int minX = static_cast<int>(srcW), minY = static_cast<int>(srcH);
+    int maxX = -1, maxY = -1;
+    double sumR = 0.0, sumG = 0.0, sumB = 0.0;
+    int opaqueCount = 0;
+    for (UINT y = 0; y < srcH; y++) {
+        const uint8_t* row = src.data() + static_cast<size_t>(y) * srcW * 4;
+        for (UINT x = 0; x < srcW; x++) {
+            const uint8_t* px = row + x * 4;
+            uint8_t a = px[3];
+            if (a >= 20) {
+                minX = std::min(minX, static_cast<int>(x));
+                minY = std::min(minY, static_cast<int>(y));
+                maxX = std::max(maxX, static_cast<int>(x));
+                maxY = std::max(maxY, static_cast<int>(y));
+            }
+            if (a >= 40) {
+                float fa = a / 255.0f;
+                sumB += (px[0] / 255.0f) / fa;
+                sumG += (px[1] / 255.0f) / fa;
+                sumR += (px[2] / 255.0f) / fa;
+                opaqueCount++;
+            }
+        }
+    }
+    if (maxX < minX || maxY < minY) {
+        ComPtr<ID2D1Bitmap> bmp;
+        if (FAILED(m_gfx->d2dCtx->CreateBitmapFromWicBitmap(conv.Get(), nullptr, &bmp))) {
+            return nullptr;
+        }
+        return bmp.Detach();
+    }
+
+    const int bw = maxX - minX + 1;
+    const int bh = maxY - minY + 1;
+    const float ar = static_cast<float>(bw) / static_cast<float>(bh);
+
+    auto cornerAvgAlpha = [&](float ux, float uy) -> float {
+        int cx = std::clamp(minX + static_cast<int>(std::lround(ux * (bw - 1))), 0, static_cast<int>(srcW) - 1);
+        int cy = std::clamp(minY + static_cast<int>(std::lround(uy * (bh - 1))), 0, static_cast<int>(srcH) - 1);
+        int sum = 0, cnt = 0;
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                int sx = std::clamp(cx + dx, 0, static_cast<int>(srcW) - 1);
+                int sy = std::clamp(cy + dy, 0, static_cast<int>(srcH) - 1);
+                sum += src[(static_cast<size_t>(sy) * srcW + sx) * 4 + 3];
+                cnt++;
+            }
+        }
+        return cnt ? static_cast<float>(sum) / cnt : 0.0f;
+    };
+
+    const bool alreadySquircle =
+        (ar >= 0.85f && ar <= 1.18f) &&
+        cornerAvgAlpha(0.13f, 0.13f) >= 160.0f &&
+        cornerAvgAlpha(0.87f, 0.13f) >= 160.0f &&
+        cornerAvgAlpha(0.13f, 0.87f) >= 160.0f &&
+        cornerAvgAlpha(0.87f, 0.87f) >= 160.0f;
+
+    auto sampleSrcBilinear = [&](float fx, float fy, float& outB, float& outG, float& outR, float& outA) {
+        if (fx < -0.5f || fy < -0.5f || fx > srcW - 0.5f || fy > srcH - 0.5f) {
+            outB = outG = outR = outA = 0.0f;
+            return;
+        }
+        fx = std::clamp(fx, 0.0f, static_cast<float>(srcW - 1));
+        fy = std::clamp(fy, 0.0f, static_cast<float>(srcH - 1));
+        int x0 = static_cast<int>(std::floor(fx));
+        int y0 = static_cast<int>(std::floor(fy));
+        int x1 = std::min(x0 + 1, static_cast<int>(srcW - 1));
+        int y1 = std::min(y0 + 1, static_cast<int>(srcH - 1));
+        float tx = fx - x0;
+        float ty = fy - y0;
+
+        auto p00 = &src[(static_cast<size_t>(y0) * srcW + x0) * 4];
+        auto p10 = &src[(static_cast<size_t>(y0) * srcW + x1) * 4];
+        auto p01 = &src[(static_cast<size_t>(y1) * srcW + x0) * 4];
+        auto p11 = &src[(static_cast<size_t>(y1) * srcW + x1) * 4];
+
+        float w00 = (1.0f - tx) * (1.0f - ty);
+        float w10 = tx * (1.0f - ty);
+        float w01 = (1.0f - tx) * ty;
+        float w11 = tx * ty;
+
+        outB = (p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11) / 255.0f;
+        outG = (p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11) / 255.0f;
+        outR = (p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11) / 255.0f;
+        outA = (p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11) / 255.0f;
+    };
+
+    auto sampleSrcFiltered = [&](float fx, float fy, float scaleX, float scaleY,
+                                 float& outB, float& outG, float& outR, float& outA) {
+        if (scaleX > 1.25f || scaleY > 1.25f) {
+            float accB = 0.0f, accG = 0.0f, accR = 0.0f, accA = 0.0f;
+            float rx = scaleX * 0.34f;
+            float ry = scaleY * 0.34f;
+            for (int sy = -1; sy <= 1; sy++) {
+                for (int sx = -1; sx <= 1; sx++) {
+                    float sb, sg, sr, sa;
+                    sampleSrcBilinear(fx + sx * rx, fy + sy * ry, sb, sg, sr, sa);
+                    accB += sb;
+                    accG += sg;
+                    accR += sr;
+                    accA += sa;
+                }
+            }
+            constexpr float inv9 = 1.0f / 9.0f;
+            outB = accB * inv9;
+            outG = accG * inv9;
+            outR = accR * inv9;
+            outA = accA * inv9;
+        } else {
+            sampleSrcBilinear(fx, fy, outB, outG, outR, outA);
+        }
+    };
+
+    constexpr int kOutSz = 128;
+    constexpr float kCenter = 63.5f;
+    constexpr float kHalf = 59.0f;   // 118x118 squircle inside 128x128
+    constexpr float kExp = 4.6f;     // macOS continuous squircle curve
+
+    float avgR = 0.2f, avgG = 0.25f, avgB = 0.35f, avgLum = 0.5f;
+    if (opaqueCount > 0) {
+        avgR = static_cast<float>(sumR / opaqueCount);
+        avgG = static_cast<float>(sumG / opaqueCount);
+        avgB = static_cast<float>(sumB / opaqueCount);
+        avgLum = 0.2126f * avgR + 0.7152f * avgG + 0.0722f * avgB;
+    }
+    const bool useLightTile = !alreadySquircle && (avgLum < 0.28f);
+
+    // Inner foreground rect for non-squircle icons (~72% of squircle = 85px max dimension)
+    float innerMax = kHalf * 2.0f * 0.72f;
+    float fgW = (bw >= bh) ? innerMax : innerMax * ar;
+    float fgH = (bh >= bw) ? innerMax : innerMax / std::max(0.15f, ar);
+    float fgLeft = kCenter - fgW * 0.5f;
+    float fgTop = kCenter - fgH * 0.5f;
+
+    const float sqScaleX = static_cast<float>(bw - 1) / (kHalf * 2.0f);
+    const float sqScaleY = static_cast<float>(bh - 1) / (kHalf * 2.0f);
+    const float fgScaleX = static_cast<float>(bw - 1) / std::max(1.0f, fgW);
+    const float fgScaleY = static_cast<float>(bh - 1) / std::max(1.0f, fgH);
+
+    std::vector<uint8_t> dst(static_cast<size_t>(kOutSz) * kOutSz * 4, 0);
+
+    for (int y = 0; y < kOutSz; y++) {
+        float ny = std::fabs((y - kCenter) / kHalf);
+        float gradT = std::clamp((y - (kCenter - kHalf)) / (kHalf * 2.0f), 0.0f, 1.0f);
+        uint8_t* drow = dst.data() + static_cast<size_t>(y) * kOutSz * 4;
+
+        for (int x = 0; x < kOutSz; x++) {
+            float nx = std::fabs((x - kCenter) / kHalf);
+            float d = std::pow(std::pow(nx, kExp) + std::pow(ny, kExp), 1.0f / kExp);
+            // True Euclidean pixel distance to squircle boundary (smooth corner & edge AA)
+            float gx = (nx > 1e-5f) ? std::pow(nx, kExp - 1.0f) : 0.0f;
+            float gy = (ny > 1e-5f) ? std::pow(ny, kExp - 1.0f) : 0.0f;
+            float dPow = (d > 1e-5f) ? std::pow(d, kExp - 1.0f) : 1.0f;
+            float gradLen = std::max(1.0f, std::sqrt(gx * gx + gy * gy) / dPow);
+            float sdfPx = (1.0f - d) * kHalf / gradLen;
+            float maskA = std::clamp(sdfPx + 0.5f, 0.0f, 1.0f);
+            if (maskA <= 0.001f) continue;
+
+            float rimBand = (sdfPx > 0.0f && sdfPx < 2.2f)
+                                ? std::sin(3.14159265f * sdfPx / 2.2f)
+                                : 0.0f;
+
+            float outR = 0.0f, outG = 0.0f, outB = 0.0f, outA = 0.0f;
+
+            if (alreadySquircle) {
+                float u = (x - (kCenter - kHalf)) / (kHalf * 2.0f);
+                float v = (y - (kCenter - kHalf)) / (kHalf * 2.0f);
+                float fx = minX + u * (bw - 1);
+                float fy = minY + v * (bh - 1);
+                sampleSrcFiltered(fx, fy, sqScaleX, sqScaleY, outB, outG, outR, outA);
+
+                float specAlpha = rimBand * (0.14f * (1.0f - gradT) + 0.04f);
+                outR = outR * (1.0f - specAlpha) + specAlpha;
+                outG = outG * (1.0f - specAlpha) + specAlpha;
+                outB = outB * (1.0f - specAlpha) + specAlpha;
+                outA = std::max(outA, specAlpha);
+
+                outR *= maskA;
+                outG *= maskA;
+                outB *= maskA;
+                outA *= maskA;
+            } else {
+                // Squircle tile backdrop (unpremultiplied base then premultiplied by maskA)
+                float bgR, bgG, bgB;
+                if (useLightTile) {
+                    bgR = 0.95f * (1.0f - gradT) + 0.86f * gradT;
+                    bgG = 0.96f * (1.0f - gradT) + 0.89f * gradT;
+                    bgB = 0.98f * (1.0f - gradT) + 0.93f * gradT;
+                } else {
+                    float baseTopR = 0.173f, baseTopG = 0.192f, baseTopB = 0.247f;  // #2C313F
+                    float baseBotR = 0.094f, baseBotG = 0.106f, baseBotB = 0.141f;  // #181B24
+                    float baseR = baseTopR * (1.0f - gradT) + baseBotR * gradT;
+                    float baseG = baseTopG * (1.0f - gradT) + baseBotG * gradT;
+                    float baseB = baseTopB * (1.0f - gradT) + baseBotB * gradT;
+                    bgR = baseR * 0.86f + avgR * 0.14f;
+                    bgG = baseG * 0.86f + avgG * 0.14f;
+                    bgB = baseB * 0.86f + avgB * 0.14f;
+                }
+
+                // Subtle 1px inner specular glass rim
+                float rimA = rimBand * (useLightTile ? (0.45f * (1.0f - gradT) + 0.10f)
+                                                     : (0.18f * (1.0f - gradT) + 0.06f));
+                bgR = bgR * (1.0f - rimA) + rimA;
+                bgG = bgG * (1.0f - rimA) + rimA;
+                bgB = bgB * (1.0f - rimA) + rimA;
+
+                // Subtle 2px downward shadow from foreground icon
+                float shU = (x - fgLeft) / fgW;
+                float shV = ((y - 2.0f) - fgTop) / fgH;
+                if (shU >= 0.0f && shU <= 1.0f && shV >= 0.0f && shV <= 1.0f) {
+                    float sB, sG, sR, sA;
+                    sampleSrcFiltered(minX + shU * (bw - 1), minY + shV * (bh - 1),
+                                      fgScaleX, fgScaleY, sB, sG, sR, sA);
+                    float shDim = 1.0f - 0.24f * sA;
+                    bgR *= shDim;
+                    bgG *= shDim;
+                    bgB *= shDim;
+                }
+
+                // Foreground icon composited in premultiplied space over opaque tile
+                float fgB = 0.0f, fgG = 0.0f, fgR = 0.0f, fgA = 0.0f;
+                float u = (x - fgLeft) / fgW;
+                float v = (y - fgTop) / fgH;
+                if (u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f) {
+                    sampleSrcFiltered(minX + u * (bw - 1), minY + v * (bh - 1),
+                                      fgScaleX, fgScaleY, fgB, fgG, fgR, fgA);
+                }
+
+                outR = (fgR + bgR * (1.0f - fgA)) * maskA;
+                outG = (fgG + bgG * (1.0f - fgA)) * maskA;
+                outB = (fgB + bgB * (1.0f - fgA)) * maskA;
+                outA = maskA;
+            }
+
+            drow[x * 4 + 0] = static_cast<uint8_t>(std::clamp(outB * 255.0f, 0.0f, 255.0f));
+            drow[x * 4 + 1] = static_cast<uint8_t>(std::clamp(outG * 255.0f, 0.0f, 255.0f));
+            drow[x * 4 + 2] = static_cast<uint8_t>(std::clamp(outR * 255.0f, 0.0f, 255.0f));
+            drow[x * 4 + 3] = static_cast<uint8_t>(std::clamp(outA * 255.0f, 0.0f, 255.0f));
+        }
+    }
+
     ComPtr<ID2D1Bitmap> bmp;
-    if (FAILED(m_gfx->d2dCtx->CreateBitmapFromWicBitmap(conv.Get(), nullptr, &bmp))) {
+    D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+    if (FAILED(m_gfx->d2dCtx->CreateBitmap(D2D1::SizeU(kOutSz, kOutSz), dst.data(), kOutSz * 4, &bp, &bmp))) {
         return nullptr;
     }
     return bmp.Detach();
@@ -992,7 +1306,7 @@ void StandaloneDock::OnStartKeyPressed() {
     if (IsIslandPanelOpen()) {
         // Launcher is currently open and about to toggle closed
         m_startSummonUntil = 0.0;
-        if (m_cfg.autoHide && !m_mouseInside && !m_menuOpen) {
+        if (m_cfg.autoHide && !m_mouseInside && !m_menuOpen && !m_dragging) {
             KillTimer(m_hwnd, kHideDelayTimerId);
             KillTimer(m_hwnd, kTriggerHidePollId);
             m_dockTargetVisible = false;
@@ -1031,7 +1345,7 @@ void StandaloneDock::ShowDock(bool bypassFullscreen) {
 }
 
 void StandaloneDock::ScheduleHide() {
-    if (!m_cfg.autoHide || m_menuOpen) return;
+    if (!m_cfg.autoHide || m_menuOpen || m_dragging) return;
     SetTimer(m_hwnd, kHideDelayTimerId, static_cast<UINT>(m_cfg.hideDelayMs), nullptr);
 }
 
@@ -1078,9 +1392,15 @@ void StandaloneDock::StepAnimation() {
 
     // Frame-rate independent exponential smoothing for 180 Hz+ displays
     const float alpha = 1.0f - std::exp(-24.0f * dt);
-    for (auto& item : m_items) {
+    const float slideDecay = std::exp(-20.0f * dt);
+    for (size_t i = 0; i < m_items.size(); i++) {
+        auto& item = m_items[i];
         float targetScale = 1.0f;
-        if (m_hoverIdx >= 0 && m_cfg.magnification > 1.01f && item.centerX > 0.0f) {
+        if (m_dragging) {
+            if (static_cast<int>(i) == m_dragItemIdx) {
+                targetScale = std::max(1.12f, m_cfg.magnification * 0.92f);
+            }
+        } else if (m_hoverIdx >= 0 && m_cfg.magnification > 1.01f && item.centerX > 0.0f) {
             float dist = std::fabs(m_mouseX - item.centerX);
             float range = m_cfg.magnificationRange;
             if (dist < range) {
@@ -1095,6 +1415,12 @@ void StandaloneDock::StepAnimation() {
             stillMoving = true;
         } else {
             item.currentScale = item.targetScale;
+        }
+        if (std::fabs(item.slideOffsetX) > 0.25f) {
+            item.slideOffsetX *= slideDecay;
+            stillMoving = true;
+        } else {
+            item.slideOffsetX = 0.0f;
         }
         if (item.bounceStart >= 0.0) {
             if (now - item.bounceStart < 0.75) {
@@ -1278,15 +1604,8 @@ void StandaloneDock::Render() {
     if (m_gfx->dotBrush) m_gfx->dotBrush->SetColor(D2D1::ColorF(0.95f, 0.96f, 0.98f, 0.92f * eased));
     if (m_gfx->sepBrush) m_gfx->sepBrush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.20f * eased));
 
-    for (size_t i = 0; i < m_items.size(); i++) {
-        const auto& item = m_items[i];
-        if (drawSep && !sepDrawn && !item.isPinned && m_gfx->sepBrush) {
-            float sx = item.centerX - item.drawSize * 0.5f - 7.0f;
-            ctx->DrawLine(D2D1::Point2F(sx, pillTop + 10.0f),
-                          D2D1::Point2F(sx, pillBottom - 10.0f), m_gfx->sepBrush.Get(), 1.0f);
-            sepDrawn = true;
-        }
-
+    auto drawItem = [&](size_t idx, bool isDraggedOverlay) {
+        const auto& item = m_items[idx];
         float bounceOffset = 0.0f;
         if (item.bounceStart >= 0.0) {
             double bt = now - item.bounceStart;
@@ -1296,17 +1615,57 @@ void StandaloneDock::Render() {
         }
 
         float sz = item.drawSize;
-        float iconLeft = item.centerX - sz * 0.5f;
-        float iconBottom = pillBottom - 10.0f + bounceOffset;
+        float cxItem = item.centerX + item.slideOffsetX;
+        float liftY = 0.0f;
+        if (isDraggedOverlay) {
+            float minCx = pillLeft + 12.0f + sz * 0.5f;
+            float maxCx = pillRight - 12.0f - sz * 0.5f;
+            if (minCx > maxCx) minCx = maxCx = (pillLeft + pillRight) * 0.5f;
+            cxItem = std::clamp(m_dragCursorDipX + m_dragGrabOffsetX, minCx, maxCx);
+            liftY = -6.0f;
+        }
+
+        float iconLeft = cxItem - sz * 0.5f;
+        float iconBottom = pillBottom - 10.0f + bounceOffset + liftY;
         float iconTop = iconBottom - sz;
         D2D1_RECT_F iconRect = D2D1::RectF(iconLeft, iconTop, iconLeft + sz, iconBottom);
 
+        if (isDraggedOverlay) {
+            D2D1_ROUNDED_RECT hiRr = D2D1::RoundedRect(
+                D2D1::RectF(iconLeft - 4.0f, iconTop - 4.0f, iconLeft + sz + 4.0f, iconBottom + 4.0f),
+                10.0f, 10.0f);
+            if (m_gfx->bgBrush) {
+                m_gfx->bgBrush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.12f * eased));
+                ctx->FillRoundedRectangle(hiRr, m_gfx->bgBrush.Get());
+            }
+            if (m_gfx->borderBrush) {
+                m_gfx->borderBrush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.26f * eased));
+                ctx->DrawRoundedRectangle(hiRr, m_gfx->borderBrush.Get(), 1.0f);
+            }
+        }
+
         if (item.isStartButton) {
             // Draw crisp macOS-style 9-dot Launchpad / Start icon
+            if (m_cfg.squircleIcons) {
+                float pad = sz * 0.04f;
+                D2D1_ROUNDED_RECT sq = D2D1::RoundedRect(
+                    D2D1::RectF(iconRect.left + pad, iconRect.top + pad,
+                                iconRect.right - pad, iconRect.bottom - pad),
+                    sz * 0.225f, sz * 0.225f);
+                if (m_gfx->bgBrush) {
+                    m_gfx->bgBrush->SetColor(D2D1::ColorF(0.145f, 0.165f, 0.212f, eased));
+                    ctx->FillRoundedRectangle(sq, m_gfx->bgBrush.Get());
+                }
+                if (m_gfx->borderBrush) {
+                    m_gfx->borderBrush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.18f * eased));
+                    ctx->DrawRoundedRectangle(sq, m_gfx->borderBrush.Get(), 1.0f);
+                }
+            }
+            float dotScale = m_cfg.squircleIcons ? 0.86f : 1.0f;
             float cx = (iconRect.left + iconRect.right) * 0.5f;
             float cy = (iconRect.top + iconRect.bottom) * 0.5f;
-            float tile = sz * 0.16f;
-            float step = sz * 0.25f;
+            float tile = sz * 0.16f * dotScale;
+            float step = sz * 0.25f * dotScale;
             const D2D1_COLOR_F colors[3][3] = {
                 {D2D1::ColorF(0.35f, 0.78f, 1.0f, eased), D2D1::ColorF(0.45f, 0.65f, 1.0f, eased), D2D1::ColorF(0.70f, 0.50f, 1.0f, eased)},
                 {D2D1::ColorF(0.30f, 0.88f, 0.72f, eased), D2D1::ColorF(0.98f, 0.84f, 0.35f, eased), D2D1::ColorF(1.0f, 0.48f, 0.52f, eased)},
@@ -1326,15 +1685,32 @@ void StandaloneDock::Render() {
                 }
             }
         } else if (ID2D1Bitmap* bmp = GetItemBitmap(item)) {
-            ctx->DrawBitmap(bmp, iconRect, eased, D2D1_INTERPOLATION_MODE_LINEAR);
+            ctx->DrawBitmap(bmp, iconRect, eased, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
         }
 
-        if (m_cfg.dotIndicator && item.isActive && m_gfx->dotBrush) {
+        if (m_cfg.dotIndicator && item.isActive && m_gfx->dotBrush && !isDraggedOverlay) {
             float dotR = item.windows.size() > 1 ? 2.6f : 2.1f;
             ctx->FillEllipse(
-                D2D1::Ellipse(D2D1::Point2F(item.centerX, pillBottom - 4.5f), dotR, dotR),
+                D2D1::Ellipse(D2D1::Point2F(cxItem, pillBottom - 4.5f), dotR, dotR),
                 m_gfx->dotBrush.Get());
         }
+    };
+
+    for (size_t i = 0; i < m_items.size(); i++) {
+        const auto& item = m_items[i];
+        if (drawSep && !sepDrawn && !item.isPinned && m_gfx->sepBrush) {
+            float sx = item.centerX - item.drawSize * 0.5f - 7.0f;
+            ctx->DrawLine(D2D1::Point2F(sx, pillTop + 10.0f),
+                          D2D1::Point2F(sx, pillBottom - 10.0f), m_gfx->sepBrush.Get(), 1.0f);
+            sepDrawn = true;
+        }
+        if (m_dragging && static_cast<int>(i) == m_dragItemIdx) {
+            continue;
+        }
+        drawItem(i, false);
+    }
+    if (m_dragging && m_dragItemIdx >= 0 && m_dragItemIdx < static_cast<int>(m_items.size())) {
+        drawItem(static_cast<size_t>(m_dragItemIdx), true);
     }
 
     HRESULT hr = ctx->EndDraw();
@@ -1482,6 +1858,24 @@ void StandaloneDock::OnMouseMove(int x, int y) {
     if (m_cfg.autoHide) {
         SetTimer(m_hwnd, kTriggerHidePollId, 180, nullptr);
     }
+
+    if (m_lbuttonDown) {
+        if (!m_dragging) {
+            int thresh = std::max(5, static_cast<int>(std::round(6.0f * m_dpiScale)));
+            if (std::abs(x - m_dragPressX) >= thresh || std::abs(y - m_dragPressY) >= thresh) {
+                m_dragging = true;
+                m_hoverIdx = -1;
+                HideTooltip();
+            }
+        }
+        if (m_dragging) {
+            UpdateDragPosition(x);
+            StartAnimTimer();
+            Render();
+            return;
+        }
+    }
+
     m_mouseX = x / m_dpiScale;
     m_hoverIdx = HitTestItem(x, y);
     if (m_hoverIdx >= 0) {
@@ -1494,6 +1888,9 @@ void StandaloneDock::OnMouseMove(int x, int y) {
 
 void StandaloneDock::OnMouseLeave() {
     m_trackingMouse = false;
+    if (m_dragging) {
+        return;
+    }
     m_mouseInside = false;
     m_hoverIdx = -1;
     m_mouseX = -10000.0f;
@@ -1503,6 +1900,213 @@ void StandaloneDock::OnMouseLeave() {
         ScheduleHide();
     } else if (m_cfg.autoHide) {
         SetTimer(m_hwnd, kTriggerHidePollId, 180, nullptr);
+    }
+}
+
+void StandaloneDock::OnLButtonDown(int x, int y) {
+    m_lbuttonDown = false;
+    m_dragging = false;
+    m_dragItemIdx = -1;
+    m_dragKey.clear();
+
+    if (m_cfg.locked) return;
+    int idx = HitTestItem(x, y);
+    if (idx < 0 || idx >= static_cast<int>(m_items.size()) || m_items[idx].isStartButton) {
+        return;
+    }
+
+    m_lbuttonDown = true;
+    m_dragging = false;
+    m_dragItemIdx = idx;
+    m_dragKey = m_items[idx].key;
+    m_dragWasPinned = m_items[idx].isPinned;
+    m_dragPressX = x;
+    m_dragPressY = y;
+    m_dragCursorDipX = x / m_dpiScale;
+    m_dragGrabOffsetX = (m_items[idx].centerX + m_items[idx].slideOffsetX) - m_dragCursorDipX;
+    SetCapture(m_hwnd);
+}
+
+void StandaloneDock::UpdateDragPosition(int x) {
+    if (m_dragItemIdx < 0 || m_dragItemIdx >= static_cast<int>(m_items.size())) return;
+
+    m_dragCursorDipX = x / m_dpiScale;
+    float dragCenterX = m_dragCursorDipX + m_dragGrabOffsetX;
+
+    int firstPinIdx = (!m_items.empty() && m_items[0].isStartButton) ? 1 : 0;
+    int pinnedCount = 0;
+    for (int i = firstPinIdx; i < static_cast<int>(m_items.size()); i++) {
+        if (m_items[i].isPinned) pinnedCount++;
+    }
+    int lastPinIdx = firstPinIdx + pinnedCount - 1;
+
+    auto relayoutPreservingNeighbors = [&]() {
+        std::vector<float> oldVisualX(m_items.size());
+        for (size_t i = 0; i < m_items.size(); i++) {
+            oldVisualX[i] = m_items[i].centerX + m_items[i].slideOffsetX;
+        }
+        return oldVisualX;
+    };
+    auto applySlideDeltas = [&](const std::vector<float>& oldVisualX) {
+        LayoutItemsInWindow();
+        for (size_t i = 0; i < m_items.size(); i++) {
+            if (static_cast<int>(i) == m_dragItemIdx) {
+                m_items[i].slideOffsetX = 0.0f;
+            } else {
+                m_items[i].slideOffsetX = oldVisualX[i] - m_items[i].centerX;
+            }
+        }
+    };
+
+    // Allow dragging an unpinned running app left past the separator to pin it (and back right to unpin before drop)
+    if (!m_dragWasPinned) {
+        if (!m_items[m_dragItemIdx].isPinned && pinnedCount > 0) {
+            float sepBoundary = m_items[lastPinIdx].centerX + m_items[lastPinIdx].drawSize * 0.5f + 4.0f;
+            if (dragCenterX < sepBoundary) {
+                auto oldX = relayoutPreservingNeighbors();
+                int dst = lastPinIdx + 1;
+                if (m_dragItemIdx > dst) {
+                    DockItem moved = std::move(m_items[m_dragItemIdx]);
+                    float movedOld = oldX[m_dragItemIdx];
+                    m_items.erase(m_items.begin() + m_dragItemIdx);
+                    oldX.erase(oldX.begin() + m_dragItemIdx);
+                    moved.isPinned = true;
+                    m_items.insert(m_items.begin() + dst, std::move(moved));
+                    oldX.insert(oldX.begin() + dst, movedOld);
+                    m_dragItemIdx = dst;
+                } else {
+                    m_items[m_dragItemIdx].isPinned = true;
+                }
+                applySlideDeltas(oldX);
+            }
+        } else if (m_items[m_dragItemIdx].isPinned && pinnedCount > 0) {
+            bool hasUnpinnedRight = (lastPinIdx + 1 < static_cast<int>(m_items.size()));
+            if (m_dragItemIdx == lastPinIdx &&
+                (dragCenterX > m_items[lastPinIdx].centerX + m_cfg.iconSize * 0.75f ||
+                 (hasUnpinnedRight && dragCenterX > m_items[lastPinIdx + 1].centerX))) {
+                auto oldX = relayoutPreservingNeighbors();
+                m_items[m_dragItemIdx].isPinned = false;
+                applySlideDeltas(oldX);
+            }
+        }
+    }
+
+    int secStart = firstPinIdx;
+    int secEnd = static_cast<int>(m_items.size()) - 1;
+    if (m_items[m_dragItemIdx].isPinned) {
+        secStart = firstPinIdx;
+        secEnd = firstPinIdx - 1;
+        for (int i = firstPinIdx; i < static_cast<int>(m_items.size()); i++) {
+            if (m_items[i].isPinned) secEnd = i;
+        }
+    } else {
+        secStart = static_cast<int>(m_items.size());
+        for (int i = firstPinIdx; i < static_cast<int>(m_items.size()); i++) {
+            if (!m_items[i].isPinned) {
+                secStart = i;
+                break;
+            }
+        }
+        secEnd = static_cast<int>(m_items.size()) - 1;
+    }
+
+    while (m_dragItemIdx > secStart && dragCenterX < m_items[m_dragItemIdx - 1].centerX) {
+        auto oldX = relayoutPreservingNeighbors();
+        std::swap(m_items[m_dragItemIdx], m_items[m_dragItemIdx - 1]);
+        std::swap(oldX[m_dragItemIdx], oldX[m_dragItemIdx - 1]);
+        m_dragItemIdx--;
+        applySlideDeltas(oldX);
+    }
+    while (m_dragItemIdx < secEnd && dragCenterX > m_items[m_dragItemIdx + 1].centerX) {
+        auto oldX = relayoutPreservingNeighbors();
+        std::swap(m_items[m_dragItemIdx], m_items[m_dragItemIdx + 1]);
+        std::swap(oldX[m_dragItemIdx], oldX[m_dragItemIdx + 1]);
+        m_dragItemIdx++;
+        applySlideDeltas(oldX);
+    }
+}
+
+void StandaloneDock::CommitDragOrder() {
+    if (m_dragItemIdx < 0 || m_dragItemIdx >= static_cast<int>(m_items.size())) return;
+
+    const float sz = m_items[m_dragItemIdx].drawSize;
+    float minCx = m_pillLeft + 12.0f + sz * 0.5f;
+    float maxCx = m_pillRight - 12.0f - sz * 0.5f;
+    if (minCx > maxCx) minCx = maxCx = (m_pillLeft + m_pillRight) * 0.5f;
+    const float droppedVisualX = std::clamp(m_dragCursorDipX + m_dragGrabOffsetX, minCx, maxCx);
+    const std::wstring droppedKey = m_items[m_dragItemIdx].key;
+
+    std::vector<DockPin> newPins;
+    std::vector<std::wstring> newRunning;
+    for (const auto& item : m_items) {
+        if (item.isStartButton) continue;
+        if (item.isPinned) {
+            DockPin pin;
+            pin.name = item.name;
+            pin.target = item.target;
+            pin.args = item.args;
+            pin.iconPath = item.iconPath;
+            pin.iconIndex = item.iconIndex;
+            newPins.push_back(std::move(pin));
+        } else {
+            newRunning.push_back(item.key);
+        }
+    }
+
+    m_pins = std::move(newPins);
+    m_runningOrder = std::move(newRunning);
+    SavePins();
+
+    if (m_dirtyLayout) {
+        RebuildItems();
+        m_dirtyLayout = false;
+    }
+    ResizeWindowEnvelope();
+    for (auto& item : m_items) {
+        if (!item.isStartButton && item.key == droppedKey) {
+            item.slideOffsetX = droppedVisualX - item.centerX;
+            break;
+        }
+    }
+}
+
+void StandaloneDock::OnLButtonUp(int x, int y) {
+    bool wasDragging = m_dragging;
+    m_lbuttonDown = false;
+    m_dragging = false;
+    if (GetCapture() == m_hwnd) {
+        ReleaseCapture();
+    }
+
+    if (wasDragging) {
+        CommitDragOrder();
+        m_dragItemIdx = -1;
+        m_dragKey.clear();
+        m_hoverIdx = HitTestItem(x, y);
+        StartAnimTimer();
+        Render();
+        return;
+    }
+
+    m_dragItemIdx = -1;
+    m_dragKey.clear();
+    OnClick(x, y, false);
+}
+
+void StandaloneDock::CancelDrag(bool restoreLayout) {
+    bool wasActive = m_lbuttonDown || m_dragging;
+    m_lbuttonDown = false;
+    m_dragging = false;
+    m_dragItemIdx = -1;
+    m_dragKey.clear();
+    if (GetCapture() == m_hwnd) {
+        ReleaseCapture();
+    }
+    if (wasActive && restoreLayout) {
+        m_dirtyLayout = false;
+        RebuildItems();
+        UpdateGeometryAndRender(true);
+        StartAnimTimer();
     }
 }
 
@@ -1556,8 +2160,6 @@ void StandaloneDock::OnClick(int x, int y, bool middleButton) {
 
 void StandaloneDock::OnRightClick(int x, int y) {
     int idx = HitTestItem(x, y);
-    HMENU menu = CreatePopupMenu();
-    if (!menu) return;
 
     enum Cmd {
         kCmdLaunch = 1,
@@ -1565,34 +2167,35 @@ void StandaloneDock::OnRightClick(int x, int y) {
         kCmdTogglePin = 2,
         kCmdCloseAll = 3,
         kCmdAutoHide = 4,
+        kCmdLockDock = 8,
+        kCmdSquircleIcons = 9,
         kCmdReload = 5,
         kCmdQuit = 6
     };
 
+    std::vector<macui::GlassMenuItem> items;
     if (idx >= 0 && idx < static_cast<int>(m_items.size()) && !m_items[idx].isStartButton) {
         const auto& item = m_items[idx];
-        AppendMenuW(menu, MF_STRING, kCmdLaunch, item.name.c_str());
-        AppendMenuW(menu, MF_STRING, kCmdLaunchAdmin, L"Ex\u00e9cuter en tant qu'administrateur");
-        AppendMenuW(menu, MF_STRING, kCmdTogglePin,
-                    item.isPinned ? L"Unpin from Dock" : L"Pin to Dock");
+        items.push_back({kCmdLaunch, item.name, L"", false, true, false, true, false});
+        items.push_back({kCmdLaunchAdmin, L"Ex\u00e9cuter en tant qu'administrateur"});
+        items.push_back({kCmdTogglePin, item.isPinned ? L"Unpin from Dock" : L"Pin to Dock"});
         if (!item.windows.empty()) {
-            AppendMenuW(menu, MF_STRING, kCmdCloseAll, L"Close window");
+            items.push_back({kCmdCloseAll, L"Close window", L"", false, true, false, false, true});
         }
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        items.push_back({0, L"", L"", true});
     }
-    AppendMenuW(menu, MF_STRING | (m_cfg.autoHide ? MF_CHECKED : 0),
-                kCmdAutoHide, L"Auto-hide Dock");
-    AppendMenuW(menu, MF_STRING, kCmdReload, L"Reload settings");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kCmdQuit, L"Quit MacIslandDock");
+    items.push_back({kCmdAutoHide, L"Auto-hide Dock", L"", false, true, m_cfg.autoHide});
+    items.push_back({kCmdLockDock, L"Lock Dock", L"", false, true, m_cfg.locked});
+    items.push_back({kCmdSquircleIcons, L"macOS Squircle Icons", L"", false, true, m_cfg.squircleIcons});
+    items.push_back({kCmdReload, L"Reload settings"});
+    items.push_back({0, L"", L"", true});
+    items.push_back({kCmdQuit, L"Quit MacIslandDock", L"", false, true, false, false, true});
 
     POINT pt{x, y};
     ClientToScreen(m_hwnd, &pt);
     m_menuOpen = true;
-    SetForegroundWindow(m_hwnd);
-    int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, m_hwnd, nullptr);
+    int cmd = macui::ShowMacGlassMenu(m_hwnd, pt, items);
     m_menuOpen = false;
-    DestroyMenu(menu);
 
     switch (cmd) {
         case kCmdLaunch:
@@ -1635,11 +2238,29 @@ void StandaloneDock::OnRightClick(int x, int y) {
             WhShim_SetSettingInt(L"hiding.autoHide", m_cfg.autoHide ? 1 : 0);
             ReloadSettings();
             break;
+        case kCmdLockDock:
+            m_cfg.locked = !m_cfg.locked;
+            WhShim_SetSettingInt(L"dock.locked", m_cfg.locked ? 1 : 0);
+            if (m_cfg.locked && (m_dragging || m_lbuttonDown)) {
+                CancelDrag(true);
+            }
+            break;
+        case kCmdSquircleIcons:
+            m_cfg.squircleIcons = !m_cfg.squircleIcons;
+            WhShim_SetSettingInt(L"dock.squircleIcons", m_cfg.squircleIcons ? 1 : 0);
+            if (m_gfx) m_gfx->iconCache.clear();
+            StartAnimTimer();
+            UpdateGeometryAndRender(false);
+            break;
         case kCmdReload:
             StandaloneIslandReloadSettings();
             ReloadSettings();
             break;
         case kCmdQuit:
+            if (HANDLE hStop = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"Local\\MacIslandDock_StopSupervisor")) {
+                SetEvent(hStop);
+                CloseHandle(hStop);
+            }
             PostQuitMessage(0);
             break;
     }
@@ -1699,13 +2320,31 @@ LRESULT CALLBACK StandaloneDock::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPA
         case WM_MOUSELEAVE:
             self->OnMouseLeave();
             return 0;
-        case WM_LBUTTONUP:
-            self->OnClick(static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)), false);
+        case WM_LBUTTONDOWN:
+            self->OnLButtonDown(static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)));
             return 0;
+        case WM_LBUTTONUP:
+            self->OnLButtonUp(static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)));
+            return 0;
+        case WM_CAPTURECHANGED:
+            if ((self->m_lbuttonDown || self->m_dragging) && reinterpret_cast<HWND>(lParam) != hWnd) {
+                self->CancelDrag(true);
+            }
+            return 0;
+        case WM_KEYDOWN:
+            if (wParam == VK_ESCAPE && (self->m_lbuttonDown || self->m_dragging)) {
+                self->CancelDrag(true);
+                return 0;
+            }
+            break;
         case WM_MBUTTONUP:
             self->OnClick(static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)), true);
             return 0;
         case WM_RBUTTONUP:
+            if (self->m_dragging || self->m_lbuttonDown) {
+                self->CancelDrag(true);
+                return 0;
+            }
             self->OnRightClick(static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)));
             return 0;
         case WM_TIMER:
@@ -1717,7 +2356,7 @@ LRESULT CALLBACK StandaloneDock::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPA
                     }
                     return 0;
                 }
-                if (!self->m_mouseInside && !self->m_menuOpen && self->m_cfg.autoHide) {
+                if (!self->m_mouseInside && !self->m_menuOpen && !self->m_dragging && self->m_cfg.autoHide) {
                     self->m_dockTargetVisible = false;
                     self->StartAnimTimer();
                 }
@@ -1725,7 +2364,7 @@ LRESULT CALLBACK StandaloneDock::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPA
             }
             if (wParam == kRefreshDebounceTimerId) {
                 KillTimer(hWnd, kRefreshDebounceTimerId);
-                if (!self->m_dockVisible) {
+                if (!self->m_dockVisible || self->m_dragging) {
                     self->m_dirtyLayout = true;
                     return 0;
                 }
@@ -1735,6 +2374,9 @@ LRESULT CALLBACK StandaloneDock::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPA
                 return 0;
             }
             if (wParam == kTriggerHidePollId) {
+                if (self->m_dragging) {
+                    return 0;
+                }
                 POINT pt{};
                 if (GetCursorPos(&pt) && self->m_dockVisible) {
                     bool heldOpen = IsIslandPanelOpen() || QpcSeconds() < self->m_startSummonUntil;
@@ -1744,7 +2386,7 @@ LRESULT CALLBACK StandaloneDock::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPA
                         self->m_winX + static_cast<int>(std::ceil((self->m_pillRight + 16.0f) * self->m_dpiScale)),
                         self->m_winY + self->m_winHeight
                     };
-                    if (!PtInRect(&activeRc, pt) && !self->m_menuOpen) {
+                    if (!PtInRect(&activeRc, pt) && !self->m_menuOpen && !self->m_dragging) {
                         self->m_mouseInside = false;
                         self->m_hoverIdx = -1;
                         self->m_mouseX = -10000.0f;
