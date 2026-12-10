@@ -115,7 +115,7 @@ int FetchExactSystemIconIndex(const std::wstring& fullPath, bool isDir);
 HBITMAP LoadShellThumbnailHBitmap(const std::wstring& fullPath, int targetPx);
 bool QueryImageDimensions(const std::wstring& fullPath, int& widthOut, int& heightOut);
 HBITMAP ComposeThumbnailTile(HBITMAP srcBmp, int tileSize);
-HBITMAP ComposeIconTile(HIMAGELIST sysLargeIcons, int sysIconIdx, int tileSize);
+HBITMAP ComposeIconTile(HIMAGELIST sysIcons, HIMAGELIST fallbackIcons, int sysIconIdx, int tileSize);
 std::vector<uint8_t> ExtractBgraPixels(HBITMAP hBmp, int& wOut, int& hOut);
 
 bool ShowNativeShellContextMenu(
@@ -124,7 +124,8 @@ bool ShowNativeShellContextMenu(
     const std::vector<FinderItem>& selectedItems,
     POINT screenPt,
     bool* commandInvokedOut = nullptr,
-    bool* renameRequestedOut = nullptr);
+    bool* renameRequestedOut = nullptr,
+    bool* compressRequestedOut = nullptr);
 
 bool TestNativeShellContextMenu(const std::wstring& fullPath);
 
@@ -137,6 +138,8 @@ bool PasteClipboardFiles(HWND owner, const std::wstring& destDir);
 bool DeleteFiles(HWND owner, const std::vector<std::wstring>& paths, bool permanent);
 bool RenameFileOrFolder(HWND owner, const std::wstring& fullPath, const std::wstring& newName);
 bool CopyFilesToFolder(HWND owner, const std::vector<std::wstring>& srcPaths, const std::wstring& destDir, bool move);
+bool CompressToZip(HWND owner, const std::vector<std::wstring>& paths, const std::wstring& destDir);
+bool StartFileDragAndDrop(HWND owner, const std::vector<std::wstring>& paths);
 bool EmptyRecycleBin(HWND owner);
 
 std::wstring CreateNewFolder(const std::wstring& dir);

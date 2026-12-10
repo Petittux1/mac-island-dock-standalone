@@ -717,13 +717,66 @@ HBITMAP ComposeThumbnailTile(HBITMAP srcBmp, int tileSize) {
     return dstBmp;
 }
 
-HBITMAP ComposeIconTile(HIMAGELIST sysLargeIcons, int sysIconIdx, int tileSize) {
-    if (!sysLargeIcons || sysIconIdx < 0 || tileSize <= 0) return nullptr;
+namespace {
 
-    HDC screen = GetDC(nullptr);
-    HDC memDc = CreateCompatibleDC(screen);
-    ReleaseDC(nullptr, screen);
-    if (!memDc) return nullptr;
+// Copies one image out of a system image list into top-down BGRA pixels.
+bool ReadImageListIconBgra(HIMAGELIST il, int sysIconIdx, int& wOut, int& hOut,
+                           std::vector<uint8_t>& out) {
+    wOut = 0;
+    hOut = 0;
+    out.clear();
+    if (!il || sysIconIdx < 0) return false;
+
+    IMAGEINFO info{};
+    if (!ImageList_GetImageInfo(il, sysIconIdx, &info) || !info.hbmImage) return false;
+    const int left = info.rcImage.left;
+    const int top = info.rcImage.top;
+    const int w = info.rcImage.right - left;
+    const int h = info.rcImage.bottom - top;
+    if (w <= 0 || h <= 0) return false;
+
+    int stripW = 0;
+    int stripH = 0;
+    std::vector<uint8_t> strip = ExtractBgraPixels(info.hbmImage, stripW, stripH);
+    if (strip.empty() || stripW < left + w || stripH < top + h) return false;
+
+    out.assign(static_cast<size_t>(w) * h * 4, 0);
+    for (int y = 0; y < h; y++) {
+        std::memcpy(out.data() + static_cast<size_t>(y) * w * 4,
+                    strip.data() + (static_cast<size_t>(y + top) * stripW + left) * 4,
+                    static_cast<size_t>(w) * 4);
+    }
+
+    bool anyVisible = false;
+    for (size_t i = 3; i < out.size(); i += 4) {
+        if (out[i] != 0) {
+            anyVisible = true;
+            break;
+        }
+    }
+    if (!anyVisible) return false;
+
+    wOut = w;
+    hOut = h;
+    return true;
+}
+
+}  // namespace
+
+// Scales one shell icon into a tile with a bilinear filter and alpha blend.
+// The image list is picked by the caller: small tiles use the 48px list and
+// large tiles use the 256px list, so the icon fills the tile at every zoom step.
+HBITMAP ComposeIconTile(HIMAGELIST sysIcons, HIMAGELIST fallbackIcons, int sysIconIdx,
+                        int tileSize) {
+    if (tileSize <= 0 || sysIconIdx < 0) return nullptr;
+
+    int srcW = 0;
+    int srcH = 0;
+    std::vector<uint8_t> src;
+    if (!ReadImageListIconBgra(sysIcons, sysIconIdx, srcW, srcH, src) &&
+        !ReadImageListIconBgra(fallbackIcons, sysIconIdx, srcW, srcH, src)) {
+        return nullptr;
+    }
 
     BITMAPINFO bmi{};
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -733,27 +786,61 @@ HBITMAP ComposeIconTile(HIMAGELIST sysLargeIcons, int sysIconIdx, int tileSize) 
     bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
     void* bits = nullptr;
-    HBITMAP hBmp = CreateDIBSection(memDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HBITMAP hBmp = CreateDIBSection(nullptr, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
     if (!hBmp || !bits) {
         if (hBmp) DeleteObject(hBmp);
-        DeleteDC(memDc);
         return nullptr;
     }
 
-    auto* px = static_cast<uint32_t*>(bits);
-    for (int i = 0; i < tileSize * tileSize; i++) px[i] = 0xFF14151A;
+    auto* dst = static_cast<uint32_t*>(bits);
+    // Same colour as the list view canvas, so the tile blends with the row.
+    const uint32_t bgR = 20, bgG = 21, bgB = 26;
+    const uint32_t bgPx = 0xFF000000u | (bgR << 16) | (bgG << 8) | bgB;
+    for (int i = 0; i < tileSize * tileSize; i++) dst[i] = bgPx;
 
-    HBITMAP old = static_cast<HBITMAP>(SelectObject(memDc, hBmp));
-    int iconW = 48, iconH = 48;
-    ImageList_GetIconSize(sysLargeIcons, &iconW, &iconH);
-    int drawW = std::min(iconW, tileSize - 8);
-    int drawH = std::min(iconH, tileSize - 8);
-    int x = (tileSize - drawW) / 2;
-    int y = (tileSize - drawH) / 2;
-    ImageList_DrawEx(sysLargeIcons, sysIconIdx, memDc, x, y, drawW, drawH,
-                     macui::kCanvasColorRef, CLR_NONE, ILD_NORMAL);
-    SelectObject(memDc, old);
-    DeleteDC(memDc);
+    const int pad = std::max(1, tileSize / 16);
+    const int avail = std::max(4, tileSize - pad * 2);
+    const double scale = std::min(static_cast<double>(avail) / srcW,
+                                  static_cast<double>(avail) / srcH);
+    const int drawW = std::max<int>(1, static_cast<int>(srcW * scale + 0.5));
+    const int drawH = std::max<int>(1, static_cast<int>(srcH * scale + 0.5));
+    const int offX = (tileSize - drawW) / 2;
+    const int offY = (tileSize - drawH) / 2;
+
+    for (int dy = 0; dy < drawH; dy++) {
+        const float sy = (drawH > 1) ? (static_cast<float>(dy) * (srcH - 1) / (drawH - 1)) : 0.0f;
+        const int y0 = static_cast<int>(sy);
+        const int y1 = std::min(y0 + 1, srcH - 1);
+        const float fy = sy - y0;
+
+        for (int dx = 0; dx < drawW; dx++) {
+            const float sx = (drawW > 1) ? (static_cast<float>(dx) * (srcW - 1) / (drawW - 1)) : 0.0f;
+            const int x0 = static_cast<int>(sx);
+            const int x1 = std::min(x0 + 1, srcW - 1);
+            const float fx = sx - x0;
+
+            auto sampleChan = [&](int ch) -> float {
+                float p00 = src[(static_cast<size_t>(y0) * srcW + x0) * 4 + ch];
+                float p10 = src[(static_cast<size_t>(y0) * srcW + x1) * 4 + ch];
+                float p01 = src[(static_cast<size_t>(y1) * srcW + x0) * 4 + ch];
+                float p11 = src[(static_cast<size_t>(y1) * srcW + x1) * 4 + ch];
+                float topRow = p00 + (p10 - p00) * fx;
+                float botRow = p01 + (p11 - p01) * fx;
+                return topRow + (botRow - topRow) * fy;
+            };
+
+            const float a = sampleChan(3);
+            const float invA = 1.0f - a / 255.0f;
+            const uint32_t outB = static_cast<uint32_t>(std::clamp<int>(
+                static_cast<int>(sampleChan(0) + bgB * invA + 0.5f), 0, 255));
+            const uint32_t outG = static_cast<uint32_t>(std::clamp<int>(
+                static_cast<int>(sampleChan(1) + bgG * invA + 0.5f), 0, 255));
+            const uint32_t outR = static_cast<uint32_t>(std::clamp<int>(
+                static_cast<int>(sampleChan(2) + bgR * invA + 0.5f), 0, 255));
+            dst[(offY + dy) * tileSize + (offX + dx)] = 0xFF000000u | (outR << 16) | (outG << 8) | outB;
+        }
+    }
+
     return hBmp;
 }
 
@@ -811,9 +898,11 @@ bool ShowNativeShellContextMenu(
     const std::vector<FinderItem>& selectedItems,
     POINT screenPt,
     bool* commandInvokedOut,
-    bool* renameRequestedOut) {
+    bool* renameRequestedOut,
+    bool* compressRequestedOut) {
     if (commandInvokedOut) *commandInvokedOut = false;
     if (renameRequestedOut) *renameRequestedOut = false;
+    if (compressRequestedOut) *compressRequestedOut = false;
     if (!owner || selectedItems.empty()) return false;
 
     ComPtr<IShellFolder> desktop;
@@ -874,6 +963,13 @@ bool ShowNativeShellContextMenu(
     HMENU hMenu = CreatePopupMenu();
     if (!hMenu) return false;
 
+    // App-owned entry above the native shell verbs. Its id is outside 1..0x7FFF
+    // so the native InvokeCommand path never sees it.
+    constexpr UINT kCmdCompressZip = 0x9001;
+    AppendMenuW(hMenu, MF_STRING, kCmdCompressZip, L"\u538b\u7f29\u4e3a ZIP \u6587\u4ef6");
+    AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+    UINT nativeStart = 2;
+
     UINT flags = CMF_NORMAL | CMF_EXPLORE;
     if (selectedItems.size() == 1 && IsRealDirectoryPath(currentDir)) {
         flags |= CMF_CANRENAME;
@@ -881,7 +977,7 @@ bool ShowNativeShellContextMenu(
     if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) {
         flags |= CMF_EXTENDEDVERBS;
     }
-    if (FAILED(cm->QueryContextMenu(hMenu, 0, 1, 0x7FFF, flags))) {
+    if (FAILED(cm->QueryContextMenu(hMenu, nativeStart, 1, 0x7FFF, flags))) {
         DestroyMenu(hMenu);
         return false;
     }
@@ -907,7 +1003,9 @@ bool ShowNativeShellContextMenu(
     hostState.cm2 = nullptr;
     hostState.cm3 = nullptr;
 
-    if (cmd >= 1 && cmd <= 0x7FFF) {
+    if (cmd == kCmdCompressZip) {
+        if (compressRequestedOut) *compressRequestedOut = true;
+    } else if (cmd >= 1 && cmd <= 0x7FFF) {
         WCHAR verbW[128]{};
         CHAR verbA[128]{};
         bool isRename = false;
@@ -1157,6 +1255,205 @@ bool RenameFileOrFolder(HWND owner, const std::wstring& fullPath, const std::wst
 bool EmptyRecycleBin(HWND owner) {
     HRESULT hr = SHEmptyRecycleBinW(owner, nullptr, 0);
     return SUCCEEDED(hr);
+}
+
+namespace {
+
+std::wstring ParentDirOfPath(const std::wstring& path) {
+    size_t sep = path.find_last_of(L"\\/");
+    if (sep == std::wstring::npos) return L"";
+    if (sep == 2 && path.size() > 1 && path[1] == L':') return path.substr(0, 3);
+    return path.substr(0, sep);
+}
+
+std::wstring QuoteArgument(const std::wstring& arg) {
+    std::wstring out = L"\"";
+    size_t backslashes = 0;
+    for (wchar_t c : arg) {
+        if (c == L'\\') {
+            backslashes++;
+            continue;
+        }
+        if (c == L'\"') {
+            out.append(backslashes * 2 + 1, L'\\');
+            out.push_back(L'\"');
+            backslashes = 0;
+            continue;
+        }
+        out.append(backslashes, L'\\');
+        backslashes = 0;
+        out.push_back(c);
+    }
+    out.append(backslashes * 2, L'\\');
+    out.push_back(L'\"');
+    return out;
+}
+
+std::wstring FindTarExe() {
+    WCHAR sysDir[MAX_PATH]{};
+    UINT n = GetSystemDirectoryW(sysDir, ARRAYSIZE(sysDir));
+    if (n > 0 && n < ARRAYSIZE(sysDir)) {
+        std::wstring candidate = std::wstring(sysDir) + L"\\tar.exe";
+        if (GetFileAttributesW(candidate.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            return candidate;
+        }
+    }
+    return L"tar.exe";
+}
+
+bool RunHiddenProcess(const std::wstring& exe, const std::wstring& args, DWORD& exitCode) {
+    std::wstring cmdLine = QuoteArgument(exe) + L" " + args;
+    std::vector<WCHAR> mutableCmd(cmdLine.begin(), cmdLine.end());
+    mutableCmd.push_back(L'\0');
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(exe.c_str(), mutableCmd.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        exitCode = GetLastError();
+        return false;
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    exitCode = 1;
+    GetExitCodeProcess(pi.hProcess, &exitCode);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+class FinderDropSource final : public IDropSource {
+public:
+    IFACEMETHODIMP QueryInterface(REFIID riid, void** ppvObject) override {
+        if (!ppvObject) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IDropSource) {
+            *ppvObject = static_cast<IDropSource*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppvObject = nullptr;
+        return E_NOINTERFACE;
+    }
+    IFACEMETHODIMP_(ULONG) AddRef() override { return static_cast<ULONG>(InterlockedIncrement(&m_ref)); }
+    IFACEMETHODIMP_(ULONG) Release() override {
+        ULONG refs = static_cast<ULONG>(InterlockedDecrement(&m_ref));
+        if (refs == 0) delete this;
+        return refs;
+    }
+    IFACEMETHODIMP QueryContinueDrag(BOOL escapePressed, DWORD keyState) override {
+        if (escapePressed) return DRAGDROP_S_CANCEL;
+        if ((keyState & MK_LBUTTON) == 0) return DRAGDROP_S_DROP;
+        return S_OK;
+    }
+    IFACEMETHODIMP GiveFeedback(DWORD) override { return DRAGDROP_S_USEDEFAULTCURSORS; }
+
+private:
+    LONG m_ref = 1;
+};
+
+}  // namespace
+
+bool CompressToZip(HWND owner, const std::vector<std::wstring>& paths, const std::wstring& destDir) {
+    std::wstring dir = IsRealDirectoryPath(destDir) ? NormalizeDirectoryPath(destDir) : std::wstring();
+    if (paths.empty() || dir.empty()) return false;
+
+    std::wstring baseName;
+    if (paths.size() == 1) {
+        size_t sep = paths[0].find_last_of(L"\\/");
+        baseName = (sep == std::wstring::npos) ? paths[0] : paths[0].substr(sep + 1);
+    }
+    if (baseName.empty()) {
+        std::wstring trimmed = dir;
+        while (trimmed.size() > 3 && (trimmed.back() == L'\\' || trimmed.back() == L'/')) {
+            trimmed.pop_back();
+        }
+        size_t sep = trimmed.find_last_of(L"\\/");
+        if (sep != std::wstring::npos && sep + 1 < trimmed.size()) {
+            baseName = trimmed.substr(sep + 1);
+        }
+    }
+    if (baseName.empty()) baseName = L"Archive";
+
+    std::wstring zipPath;
+    if (!GetUniquePathInDir(dir, baseName, L".zip", zipPath)) {
+        if (owner) MessageBoxW(owner, L"\u65e0\u6cd5\u521b\u5efa ZIP \u6587\u4ef6\u3002", L"ZIP", MB_ICONERROR);
+        return false;
+    }
+
+    std::wstring args = L"-a -cf " + QuoteArgument(zipPath);
+    size_t entryCount = 0;
+    for (const auto& path : paths) {
+        if (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+        std::wstring parent = ParentDirOfPath(path);
+        if (parent.empty()) continue;
+        size_t sep = path.find_last_of(L"\\/");
+        std::wstring name = path.substr(sep + 1);
+        if (name.empty()) continue;
+        if (name[0] == L'-') name = L"./" + name;
+        args += L" -C " + QuoteArgument(parent) + L" " + QuoteArgument(name);
+        entryCount++;
+    }
+    if (entryCount == 0) return false;
+
+    DWORD exitCode = 1;
+    bool started = RunHiddenProcess(FindTarExe(), args, exitCode);
+    if (!started || exitCode != 0) {
+        DeleteFileW(zipPath.c_str());
+        if (owner) {
+            MessageBoxW(owner, L"\u65e0\u6cd5\u538b\u7f29\u9009\u4e2d\u9879\u3002", L"ZIP", MB_ICONERROR);
+        }
+        return false;
+    }
+    return true;
+}
+
+bool StartFileDragAndDrop(HWND owner, const std::vector<std::wstring>& paths) {
+    if (paths.empty()) return false;
+    const std::wstring parentDir = ParentDirOfPath(paths[0]);
+    if (parentDir.empty()) return false;
+
+    std::vector<std::wstring> sameParent;
+    for (const auto& p : paths) {
+        if (_wcsicmp(ParentDirOfPath(p).c_str(), parentDir.c_str()) == 0) {
+            sameParent.push_back(p);
+        }
+    }
+    if (sameParent.empty()) return false;
+
+    UniquePidl parentPidl;
+    if (FAILED(SHParseDisplayName(parentDir.c_str(), nullptr, parentPidl.OutParam(), 0, nullptr)) ||
+        !parentPidl.Valid()) {
+        return false;
+    }
+
+    std::vector<UniquePidl> ownedAbs;
+    std::vector<PCUITEMID_CHILD> childPidls;
+    for (const auto& p : sameParent) {
+        UniquePidl abs;
+        if (FAILED(SHParseDisplayName(p.c_str(), nullptr, abs.OutParam(), 0, nullptr)) || !abs.Valid()) {
+            continue;
+        }
+        PCUITEMID_CHILD child = ILFindLastID(abs.Get());
+        if (!child) continue;
+        childPidls.push_back(child);
+        ownedAbs.push_back(std::move(abs));
+    }
+    if (childPidls.empty()) return false;
+
+    ComPtr<IDataObject> dataObject;
+    if (FAILED(SHCreateDataObject(parentPidl.Get(), static_cast<UINT>(childPidls.size()),
+                                  childPidls.data(), nullptr, IID_PPV_ARGS(&dataObject))) ||
+        !dataObject) {
+        return false;
+    }
+
+    ComPtr<FinderDropSource> dropSource(new FinderDropSource());
+    DWORD effect = DROPEFFECT_NONE;
+    HRESULT hr = DoDragDrop(dataObject.Get(), dropSource.Get(),
+                            DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK, &effect);
+    return SUCCEEDED(hr) && effect != DROPEFFECT_NONE;
 }
 
 std::wstring CreateNewFolder(const std::wstring& dir) {

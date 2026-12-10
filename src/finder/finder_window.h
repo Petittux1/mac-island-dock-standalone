@@ -3,6 +3,8 @@
 #include "finder_shell.h"
 #include "../mac_ui_theme.h"
 
+#include <shellapi.h>
+
 #include <d2d1.h>
 #include <dwrite.h>
 #include <commctrl.h>
@@ -153,6 +155,7 @@ private:
     // Async icons, grid thumbnails & preview panel
     void ApplyDetailsZoom();
     int GetOrAddDetailsIconTile(int sysIconIdx);
+    HIMAGELIST PickIconList(int tilePx, HIMAGELIST& fallback) const;
     void EnsureGridImageList();
     int GetOrAddGridIconTile(int sysIconIdx);
     void StartAsyncItemMediaWorker();
@@ -178,6 +181,8 @@ private:
     void ShowSelectionProperties();
     void ShowContextMenuAt(POINT screenPt);
     void ShowEmptyAreaMenuAt(POINT screenPt);
+    void HandleFileDrop(HDROP hDrop, POINT clientPt, bool fromList);
+    void CompressSelectionToZip();
     void ComputeGeometry(float winW, float winH);
     ChromeHit HitTestChrome(float dipX, float dipY) const;
     void UpdateCursorForHit(const ChromeHit& hit);
@@ -199,6 +204,7 @@ private:
 
     IImageList* m_sysSmallIcons = nullptr;
     IImageList* m_sysLargeIcons = nullptr;
+    IImageList* m_sysJumboIcons = nullptr;
     HIMAGELIST m_detailsImageList = nullptr;
     int m_detailsIconPx = 0;
     int m_detailsZoomIdx = 0;  // index into kDetailsZoomLevels (16 DIP default)

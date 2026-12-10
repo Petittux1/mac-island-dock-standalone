@@ -43,6 +43,7 @@ constexpr UINT_PTR kSearchDebounceTimerId = 1;
 constexpr UINT_PTR kAnimTimerId = 2;
 constexpr UINT WM_APP_THUMBS_READY = WM_APP + 311;
 constexpr UINT WM_APP_PREVIEW_READY = WM_APP + 312;
+constexpr UINT WM_APP_START_DRAG_OUT = WM_APP + 313;
 
 enum {
     kCmdNewFolder = 40001,
@@ -188,6 +189,7 @@ bool MacFinderWindow::Create(const std::wstring& initialPath, const std::wstring
         x, y, winW, winH,
         nullptr, nullptr, hInst, this);
     if (!m_hwnd) return false;
+    DragAcceptFiles(m_hwnd, TRUE);
 
     m_dpiScale = macui::GetWindowDpiScale(m_hwnd);
     MARGINS glassMargins{
@@ -236,12 +238,15 @@ void MacFinderWindow::CreateChildControls() {
 
     SHGetImageList(SHIL_SMALL, IID_PPV_ARGS(&m_sysSmallIcons));
     SHGetImageList(SHIL_EXTRALARGE, IID_PPV_ARGS(&m_sysLargeIcons));
+    SHGetImageList(0x4 /*SHIL_JUMBO*/, IID_PPV_ARGS(&m_sysJumboIcons));
     if (m_sysSmallIcons) {
         ListView_SetImageList(m_list, reinterpret_cast<HIMAGELIST>(m_sysSmallIcons), LVSIL_SMALL);
     }
     EnsureGridImageList();
     macui::StyleDarkListView(m_list);
     SetWindowSubclass(m_list, ListWheelSubclassProc, 0x4D414357, reinterpret_cast<DWORD_PTR>(this));
+    // The list view covers the client area, so it must accept drops itself.
+    DragAcceptFiles(m_list, TRUE);
 
     int hdrPx = -macui::DipToPx(12.5f, m_dpiScale);
     m_headerFont = CreateFontW(hdrPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
@@ -329,7 +334,9 @@ int MacFinderWindow::GetOrAddDetailsIconTile(int sysIconIdx) {
     if (auto it = m_detailsIconMap.find(sysIconIdx); it != m_detailsIconMap.end()) {
         return it->second;
     }
-    HBITMAP tile = ComposeIconTile(reinterpret_cast<HIMAGELIST>(m_sysLargeIcons), sysIconIdx, m_detailsIconPx);
+    HIMAGELIST fallback = nullptr;
+    HIMAGELIST primary = PickIconList(m_detailsIconPx, fallback);
+    HBITMAP tile = ComposeIconTile(primary, fallback, sysIconIdx, m_detailsIconPx);
     if (!tile) return -1;
     int idx = ImageList_Add(m_detailsImageList, tile, nullptr);
     DeleteObject(tile);
@@ -436,10 +443,27 @@ LRESULT CALLBACK MacFinderWindow::ListWheelSubclassProc(
         self->AdjustZoom(GET_WHEEL_DELTA_WPARAM(wParam));
         return 0;
     }
+    if (msg == WM_DROPFILES && self) {
+        POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        self->HandleFileDrop(reinterpret_cast<HDROP>(wParam), pt, true);
+        return 0;
+    }
     if (msg == WM_NCDESTROY) {
         RemoveWindowSubclass(hwnd, ListWheelSubclassProc, uIdSubclass);
     }
     return DefSubclassProc(hwnd, msg, wParam, lParam);
+}
+
+// Large tiles come from the 256px list so the icon fills the tile and stays sharp.
+HIMAGELIST MacFinderWindow::PickIconList(int tilePx, HIMAGELIST& fallback) const {
+    HIMAGELIST extra = reinterpret_cast<HIMAGELIST>(m_sysLargeIcons);
+    HIMAGELIST jumbo = reinterpret_cast<HIMAGELIST>(m_sysJumboIcons);
+    if (tilePx > 56 && jumbo) {
+        fallback = extra;
+        return jumbo;
+    }
+    fallback = jumbo;
+    return extra;
 }
 
 int MacFinderWindow::GetOrAddGridIconTile(int sysIconIdx) {
@@ -448,7 +472,9 @@ int MacFinderWindow::GetOrAddGridIconTile(int sysIconIdx) {
     if (auto it = m_gridPlaceholderMap.find(sysIconIdx); it != m_gridPlaceholderMap.end()) {
         return it->second;
     }
-    HBITMAP tile = ComposeIconTile(reinterpret_cast<HIMAGELIST>(m_sysLargeIcons), sysIconIdx, m_gridTilePx);
+    HIMAGELIST fallback = nullptr;
+    HIMAGELIST primary = PickIconList(m_gridTilePx, fallback);
+    HBITMAP tile = ComposeIconTile(primary, fallback, sysIconIdx, m_gridTilePx);
     if (!tile) return -1;
     int idx = ImageList_Add(m_gridImageList, tile, nullptr);
     DeleteObject(tile);
@@ -957,7 +983,8 @@ void MacFinderWindow::RenderChrome(HDC targetDc) {
                       brush.Get());
 
         std::wstring curNorm = tab ? NormalizeDirectoryPath(tab->currentPath) : L"";
-        for (size_t i = 0; i < m_places.size(); i++) {
+        const size_t placeCount = std::min(m_places.size(), m_placeRects.size());
+        for (size_t i = 0; i < placeCount; i++) {
             const auto& r = m_placeRects[i];
             bool activePlace = (_wcsicmp(curNorm.c_str(), NormalizeDirectoryPath(m_places[i].targetPath).c_str()) == 0);
             bool hov = (m_hoverHit.kind == ChromeHitKind::SidebarPlace &&
@@ -982,7 +1009,8 @@ void MacFinderWindow::RenderChrome(HDC targetDc) {
                           D2D1::RectF(16.0f, drvHdrTop, kSidebarW - 12.0f, drvHdrTop + 20.0f),
                           brush.Get());
 
-            for (size_t i = 0; i < m_drives.size(); i++) {
+            const size_t driveCount = std::min(m_drives.size(), m_driveRects.size());
+            for (size_t i = 0; i < driveCount; i++) {
                 const auto& r = m_driveRects[i];
                 if (r.bottom <= r.top) continue;
                 bool activeDrv = (_wcsicmp(curNorm.c_str(), NormalizeDirectoryPath(m_drives[i].root).c_str()) == 0);
@@ -1906,6 +1934,81 @@ void MacFinderWindow::CreateTextFileAndSelect() {
     }
 }
 
+void MacFinderWindow::HandleFileDrop(HDROP hDrop, POINT clientPt, bool fromList) {
+    FinderTab* tab = ActiveTab();
+    std::wstring target = (tab && IsRealDirectoryPath(tab->currentPath))
+        ? NormalizeDirectoryPath(tab->currentPath)
+        : std::wstring();
+
+    std::vector<std::wstring> paths;
+    if (hDrop) {
+        UINT cnt = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
+        for (UINT i = 0; i < cnt; i++) {
+            UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
+            if (len == 0) continue;
+            std::wstring p(len, L'\0');
+            if (DragQueryFileW(hDrop, i, p.data(), len + 1) == len) {
+                paths.push_back(std::move(p));
+            }
+        }
+    }
+
+    // Dropping onto a folder row targets that folder.
+    if (fromList && m_list && tab && !paths.empty()) {
+        LVHITTESTINFO ht{};
+        ht.pt = clientPt;
+        int row = ListView_HitTest(m_list, &ht);
+        if (row >= 0 && row < static_cast<int>(tab->visibleIndices.size())) {
+            const FinderItem& hitItem = tab->items[tab->visibleIndices[row]];
+            if (hitItem.isDir && !hitItem.fullPath.empty()) {
+                target = NormalizeDirectoryPath(hitItem.fullPath);
+            }
+        }
+    }
+
+    if (hDrop) DragFinish(hDrop);
+    if (paths.empty() || target.empty()) return;
+
+    // Skip sources already in the target and sources that would land inside themselves.
+    std::vector<std::wstring> filtered;
+    for (const auto& p : paths) {
+        std::wstring src = NormalizeDirectoryPath(p);
+        if (src.empty() || _wcsicmp(src.c_str(), target.c_str()) == 0) continue;
+        std::wstring prefix = src;
+        if (!prefix.empty() && prefix.back() != L'\\') prefix.push_back(L'\\');
+        if (_wcsicmp(target.substr(0, prefix.size()).c_str(), prefix.c_str()) == 0) continue;
+        filtered.push_back(p);
+    }
+    if (filtered.empty()) return;
+
+    const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    const bool sameDrive = !target.empty() &&
+        towupper(filtered[0][0]) == towupper(target[0]);
+    // Windows drag-drop default: move inside one volume, copy across volumes.
+    const bool move = shift || (!ctrl && sameDrive);
+
+    const std::wstring currentDir = NormalizeDirectoryPath(tab->currentPath);
+    if (CopyFilesToFolder(m_hwnd, filtered, target, move) &&
+        _wcsicmp(target.c_str(), currentDir.c_str()) == 0) {
+        RefreshCurrent();
+    }
+}
+
+void MacFinderWindow::CompressSelectionToZip() {
+    const FinderTab* tab = ActiveTab();
+    if (!tab || !IsRealDirectoryPath(tab->currentPath)) return;
+    std::vector<std::wstring> paths = GetSelectedPaths();
+    if (paths.empty()) return;
+    std::wstring destDir = NormalizeDirectoryPath(tab->currentPath);
+    HWND owner = m_hwnd;
+    std::thread([owner, paths, destDir]() {
+        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        CompressToZip(owner, paths, destDir);
+        CoUninitialize();
+    }).detach();
+}
+
 void MacFinderWindow::ShowSelectionProperties() {
     auto sel = GetSelectedItems();
     if (sel.empty()) return;
@@ -1924,15 +2027,21 @@ void MacFinderWindow::ShowContextMenuAt(POINT screenPt) {
 
     bool invoked = false;
     bool renameRequested = false;
+    bool compressRequested = false;
     auto sel = GetSelectedItems();
+    // Keep a copy: the tab data can be reloaded while the modal menu runs.
+    const std::wstring currentDir = tab->currentPath;
     if (!sel.empty()) {
-        ShowNativeShellContextMenu(m_hwnd, tab->currentPath, sel, screenPt, &invoked, &renameRequested);
+        ShowNativeShellContextMenu(m_hwnd, currentDir, sel, screenPt,
+                                   &invoked, &renameRequested, &compressRequested);
     } else {
         ShowEmptyAreaMenuAt(screenPt);
     }
 
     m_inContextMenu = false;
-    if (renameRequested) {
+    if (compressRequested) {
+        CompressSelectionToZip();
+    } else if (renameRequested) {
         RenameSelection();
     } else if (invoked || m_pendingDirRefresh) {
         m_pendingDirRefresh = false;
@@ -1979,6 +2088,9 @@ void MacFinderWindow::ShowEmptyAreaMenuAt(POINT screenPt) {
     UINT cmd = TrackPopupMenuEx(hMenu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
                                 screenPt.x, screenPt.y, m_hwnd, nullptr);
     DestroyMenu(hMenu);
+
+    tab = ActiveTab();
+    if (!tab) return;
 
     switch (cmd) {
         case kCmdNewFolder: CreateFolderAndRename(); break;
@@ -2390,25 +2502,8 @@ LRESULT MacFinderWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             return 0;
         case WM_DROPFILES: {
-            HDROP hDrop = reinterpret_cast<HDROP>(wParam);
-            const FinderTab* tab = ActiveTab();
-            if (tab && IsRealDirectoryPath(tab->currentPath)) {
-                std::vector<std::wstring> paths;
-                UINT cnt = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
-                for (UINT i = 0; i < cnt; i++) {
-                    UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
-                    if (len > 0) {
-                        std::wstring p(len, L'\0');
-                        DragQueryFileW(hDrop, i, p.data(), len + 1);
-                        paths.push_back(std::move(p));
-                    }
-                }
-                bool move = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-                if (!paths.empty() && CopyFilesToFolder(m_hwnd, paths, tab->currentPath, move)) {
-                    RefreshCurrent();
-                }
-            }
-            DragFinish(hDrop);
+            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            HandleFileDrop(reinterpret_cast<HDROP>(wParam), pt, false);
             return 0;
         }
         case WM_DEVICECHANGE:
@@ -2416,6 +2511,13 @@ LRESULT MacFinderWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 RefreshCurrent(L"", true);
             }
             return 0;
+        case WM_APP_START_DRAG_OUT: {
+            auto paths = GetSelectedPaths();
+            if (!paths.empty() && StartFileDragAndDrop(m_hwnd, paths)) {
+                RefreshCurrent();
+            }
+            return 0;
+        }
         case WM_APP_DIR_CHANGED:
             if (m_inContextMenu) {
                 m_pendingDirRefresh = true;
@@ -2440,6 +2542,10 @@ LRESULT MacFinderWindow::OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             switch (nmh->code) {
                 case NM_DBLCLK:
                     OpenSelection();
+                    return 0;
+                case LVN_BEGINDRAG:
+                    // Defer: the list view must finish its own drag-start handling first.
+                    PostMessageW(m_hwnd, WM_APP_START_DRAG_OUT, 0, 0);
                     return 0;
                 case LVN_ITEMCHANGED:
                     if (!m_inContextMenu && (GetAsyncKeyState(VK_RBUTTON) & 0x8000) == 0) {

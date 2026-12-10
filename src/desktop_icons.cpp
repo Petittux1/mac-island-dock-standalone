@@ -805,6 +805,7 @@ void DesktopIcons::ShowRecycleBinMenu(POINT screenPt) {
 
 void DesktopIcons::ShowItemContextMenu(const std::vector<int>& indices, POINT screenPt) {
     if (indices.empty()) return;
+    if (indices[0] < 0 || indices[0] >= static_cast<int>(m_items.size())) return;
     if (indices.size() == 1 && m_items[indices[0]].isRecycleBin) {
         ShowRecycleBinMenu(screenPt);
         return;
@@ -823,7 +824,9 @@ void DesktopIcons::ShowItemContextMenu(const std::vector<int>& indices, POINT sc
     };
 
     bool single = (indices.size() == 1);
-    const DesktopItem& lead = m_items[indices[0]];
+    // Copy, not a reference: m_items can be reloaded by the folder watcher while
+    // the (modal) menu is open, which used to leave a dangling reference.
+    const DesktopItem lead = m_items[indices[0]];
 
     std::vector<macui::GlassMenuItem> items;
     items.push_back({kCmdOpen, L"Ouvrir", L"", false, true, false, true, false});
